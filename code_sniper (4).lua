@@ -1,0 +1,1632 @@
+--!nolint SameLineStatement
+--[[
+    Code Sniper v7.0
+    Ловит коды из игровых анонсов и вводит их в окно Codes.
+
+    Открыть/закрыть окно: иконка, RightShift (меняется в настройках) или Insert.
+    Анонсы читаются из PlayerGui.Notification (имена ремоутов в игре захешированы).
+    Лог: F9, префикс [sniper].
+    Удержание любой кнопки (тач, мышь) запускает пружинную анимацию; см. блок Press & Hold.
+
+    Нужно от executor: gethui (обязательно), firesignal (для ввода кода).
+    Опционально: readfile/writefile, getconnections, getcustomasset, request.
+
+    Консоль:
+      getgenv().SniperTest()     поддельный анонс; при включённом автовводе РЕАЛЬНО жмёт Confirm
+      getgenv().SniperSpy(60)    пишет тексты игры и чат (с никами) в sniper_spy.txt
+
+    Сеть: запрос уходит только за фоновой картинкой, если она задана.
+]]
+
+-- повторный запуск: сначала выгружаем прошлую копию, иначе коды вводятся дважды
+local env = getgenv and getgenv() or _G
+if env.SniperUnload then pcall(env.SniperUnload) end
+
+local DEFAULTS = {
+    Trigger     = "code is:",
+    MaxWords    = 1,
+    AutoRedeem  = true,
+    Cooldown    = 2,
+    Dedup       = 15,
+    Debug       = false,
+    WaitNext    = true,
+    WaitTime    = 30,
+    Progressive = true,
+    MaxParts    = 12,
+    BuyTest     = false,
+    Ignore      = "is, code, the, new, promo, promocode, rainbow, phantom",
+    Junk        = "invalid, redeem, expired, already, activated, added, appeared, gave you, wait, later, try again, cooldown, [tip]",
+    MaxMsgWords = 20,
+    TakeAll     = true,
+    Settle      = 0.25,
+    Instant     = true,
+    Sync        = true,
+    BgUrl       = "",
+    AnimDur     = 0.22,
+    SrcAdmin    = true,
+    SrcSystem   = true,
+    SrcChat     = true,
+    SrcOther    = true,
+    Key         = "RightShift",
+    Anim        = true,
+    LogLines    = 60,
+    SkipParts   = "",
+    FlushAfter  = 4,
+    BgId        = "",
+    BgDim       = 45,
+}
+local CONFIG = table.clone(DEFAULTS)
+
+-- конфиг лежит в папке workspace экзекутора: грузится при запуске, пишется при изменениях
+local CONFIG_FILE = "codesniper_config.json"
+local savedJson
+
+local function saveConfig()
+    if not writefile then return end
+    pcall(function()
+        local json = game:GetService("HttpService"):JSONEncode(CONFIG)
+        if json ~= savedJson then
+            writefile(CONFIG_FILE, json)
+            savedJson = json
+        end
+    end)
+end
+
+do
+    local ok, data = pcall(function()
+        return game:GetService("HttpService"):JSONDecode(readfile(CONFIG_FILE))
+    end)
+    if ok and type(data) == "table" then
+        for key, def in pairs(DEFAULTS) do
+            if type(data[key]) == type(def) then CONFIG[key] = data[key] end
+        end
+        print("[sniper] настройки загружены из " .. CONFIG_FILE)
+    else
+        saveConfig()
+    end
+end
+
+local Players           = game:GetService("Players")
+local TextChatService   = game:GetService("TextChatService")
+local UserInputService  = game:GetService("UserInputService")
+local TweenService      = game:GetService("TweenService")
+local RunService        = game:GetService("RunService")
+local LocalPlayer       = Players.LocalPlayer
+local playerGui         = LocalPlayer:WaitForChild("PlayerGui")
+
+if not firesignal then warn("[CodeSniper] нет firesignal") CONFIG.AutoRedeem = false end
+
+local cachedBox, cachedConfirm
+local function codesUi()
+    if cachedBox and cachedConfirm and cachedBox:IsDescendantOf(playerGui) and cachedConfirm:IsDescendantOf(playerGui) then
+        return cachedBox, cachedConfirm
+    end
+    local root = playerGui:FindFirstChild("Codes")
+    root = root and root:FindFirstChild("Codes")
+    local holder = root and root:FindFirstChild("CodeRedeem")
+    cachedBox = holder and holder:FindFirstChild("TextBox")
+    cachedConfirm = root and root:FindFirstChild("Confirm")
+    return cachedBox, cachedConfirm
+end
+
+local function press(button)
+    local signal = button.Activated
+    if getconnections and #getconnections(signal) == 0 then
+        signal = button.MouseButton1Click
+    end
+    firesignal(signal)
+end
+
+---------------------------------------------------------------------
+-- Разбор текста
+---------------------------------------------------------------------
+local function stripTags(s)
+    local t = string.gsub(tostring(s), "<br%s*/?>", " ")
+    return (string.gsub(t, "<[^>]*>", ""))
+end
+
+local listCache = {}
+local function listOf(text)
+    if listCache[text] then return listCache[text] end
+    local out = {}
+    for item in string.gmatch(string.lower(text), "[^,]+") do
+        local v = string.match(item, "^%s*(.-)%s*$")
+        if v ~= "" then table.insert(out, v) end
+    end
+    listCache[text] = out
+    return out
+end
+local function isIgnored(w)
+    return table.find(listOf(CONFIG.Ignore), string.lower(w)) ~= nil
+end
+
+local function cleanCode(s)
+    local c = string.gsub(tostring(s), "[^%w]", "")
+    c = string.upper(c)
+    return #c > 0 and c or nil
+end
+
+local function wordsOf(body, useIgnore)
+    local out = {}
+    for w in string.gmatch(body, "%S+") do
+        if not (useIgnore and isIgnored(w)) then
+            local c = cleanCode(w)
+            if c then table.insert(out, c) end
+        end
+    end
+    return out
+end
+
+local function pickWords(words)
+    if #words == 0 then return nil end
+    if CONFIG.TakeAll then return table.concat(words) end
+    return words[1]
+end
+
+local function extractAfterTrigger(clean)
+    if CONFIG.Trigger == "" then return nil end
+    local s, e = string.find(string.lower(clean), string.lower(CONFIG.Trigger), 1, true)
+    if not s then return nil end
+    return pickWords(wordsOf(string.sub(clean, e + 1), true))
+end
+
+-- срезает только префикс вида "Имя: " (до 3 слов), двоеточия в тексте не трогает
+local function bodyOf(clean)
+    local head, rest = string.match(clean, "^([^:]*):%s+(.*)$")
+    if head and string.find(rest, "%S") then
+        local _, n = string.gsub(head, "%S+", "")
+        if n <= 3 then return rest end
+    end
+    return clean
+end
+
+---------------------------------------------------------------------
+-- Состояние
+---------------------------------------------------------------------
+local collecting = false
+local manualMode = false
+local collected  = {}
+local collectId  = 0
+local deadline   = 0
+
+local isOpen, animating = false, false
+local uisConns = {}
+local function uis(signal, fn) table.insert(uisConns, signal:Connect(fn)) end
+
+---------------------------------------------------------------------
+-- Тема и базовые компоненты
+---------------------------------------------------------------------
+local rgb = Color3.fromRGB
+local C = {
+    bg = rgb(23, 20, 36), deep = rgb(15, 13, 25), glass = rgb(190, 175, 255),
+    text = rgb(242, 239, 250), sub = rgb(168, 161, 190), dim = rgb(112, 105, 138),
+    accent = rgb(255, 166, 97), accentText = rgb(36, 20, 12), live = rgb(86, 222, 210),
+    ok = rgb(120, 214, 140), warn = rgb(244, 200, 92), err = rgb(244, 108, 130),
+    info = rgb(196, 190, 216), yellow = rgb(244, 200, 92), part = rgb(242, 239, 250),
+}
+local WHITE = Color3.new(1, 1, 1)
+local F, FM, FB, MONO = Enum.Font.BuilderSans, Enum.Font.BuilderSansMedium, Enum.Font.BuilderSansBold, Enum.Font.RobotoMono
+
+local function new(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+local function tw(o, t, props, style, dir)
+    local tween = TweenService:Create(o, TweenInfo.new(t, style or Enum.EasingStyle.Quint, dir or Enum.EasingDirection.Out), props)
+    tween:Play()
+    return tween
+end
+local function corner(p, r) return new("UICorner", { CornerRadius = UDim.new(0, r) }, p) end
+local function stroke(p, col, tr, th)
+    return new("UIStroke", { Color = col, Transparency = tr or 0, Thickness = th or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, p)
+end
+local function frame(parent, x, y, w, h, color, tr)
+    return new("Frame", {
+        Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), BorderSizePixel = 0,
+        BackgroundColor3 = color or C.bg, BackgroundTransparency = color and (tr or 0) or 1,
+    }, parent)
+end
+local function label(parent, text, x, y, w, h, ts, col, font, align)
+    return new("TextLabel", {
+        Text = text, Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), BackgroundTransparency = 1,
+        Font = font or FM, TextSize = ts or 14, TextColor3 = col or C.text,
+        TextXAlignment = align or Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+    }, parent)
+end
+
+-- Press & Hold: пружинная анимация для кнопок, вкладок, переключателей.
+-- Визуал отделён от логики: Click-обработчики не меняются, FX только двигает картинку
+-- и даёт колбэки onPress / onMove / onRelease для драга (вкладки, линза).
+-- Roblox не имеет Pointer Events: Pointer = InputBegan/InputEnded/InputChanged
+-- для Touch и MouseButton1 (мышь и тач, отмена через UserInputState.Cancel).
+local UT = Enum.UserInputType
+local FX = { live = {}, loop = nil, lastTouch = -math.huge }
+local fxConns = {}
+local SPRING_K, SPRING_C = 280, 20 -- жёсткость и демпфер: при отпускании есть лёгкий перелёт
+
+local function spring() return { x = 0, v = 0, t = 0 } end
+local function stepSpring(s, dt)
+    s.v += (SPRING_K * (s.t - s.x) - SPRING_C * s.v) * dt
+    s.x += s.v * dt
+end
+local function settled(s)
+    return math.abs(s.t - s.x) < 0.001 and math.abs(s.v) < 0.01
+end
+
+-- цели на текущий кадр: удержание дышит и пульсирует, наведение чуть приподнимает
+local function aim(s, t)
+    if s.held then
+        s.sc.t = 0.93 + 0.012 * math.sin(t * 5)
+        s.gl.t = 0.75 + 0.25 * (0.5 + 0.5 * math.sin(t * 6))
+        s.sh.t, s.tn.t = 1, 1
+    else
+        s.sc.t, s.gl.t, s.sh.t, s.tn.t = 1, 0, 0, 0
+    end
+end
+
+local function render(s)
+    if s.scaleObj then s.scaleObj.Scale = s.sc.x end
+    local tint = math.clamp(s.tn.x, 0, 1)
+    s.halo.Transparency = math.clamp(1 - 0.75 * s.gl.x, 0, 1)
+    s.halo.Color = C.glass:Lerp(C.accent, tint)
+    s.shine.BackgroundTransparency = math.clamp(1 - 0.12 * s.sh.x, 0, 1)
+    s.shine.BackgroundColor3 = WHITE:Lerp(C.accent, tint * 0.35)
+end
+
+local function ensureLoop()
+    if FX.loop then return end
+    FX.loop = RunService.Heartbeat:Connect(function(dt)
+        dt = math.min(dt, 1 / 30)
+        local t = os.clock()
+        for el, s in pairs(FX.live) do
+            aim(s, t)
+            stepSpring(s.sc, dt); stepSpring(s.gl, dt); stepSpring(s.sh, dt); stepSpring(s.tn, dt)
+            render(s)
+            if not s.held and not s.hover and settled(s.sc) and settled(s.gl) and settled(s.sh) and settled(s.tn) then
+                FX.live[el] = nil
+                s.sc.x, s.gl.x, s.sh.x, s.tn.x = s.sc.t, s.gl.t, s.sh.t, s.tn.t
+                s.sc.v, s.gl.v, s.sh.v, s.tn.v = 0, 0, 0, 0
+                render(s)
+            end
+        end
+        if next(FX.live) == nil and FX.loop then
+            FX.loop:Disconnect()
+            FX.loop = nil
+        end
+    end)
+end
+
+local function activate(s)
+    FX.live[s.el] = s
+    ensureLoop()
+end
+
+-- reason: "end" (палец отпущен) или "cancel" (ушёл за зону / отмена касания)
+local function release(s, reason, input)
+    if not s.input then return end
+    s.input, s.held = nil, false
+    if s.opts.onRelease then s.opts.onRelease(input, reason or "end") end
+    activate(s) -- пружина вернёт элемент в исходное состояние
+end
+
+local function touchCount()
+    local n = 0
+    for _, s in pairs(FX.live) do
+        if s.input and s.input.UserInputType == UT.Touch then n += 1 end
+    end
+    return n
+end
+
+local function inside(el, p, pad)
+    local a, sz = el.AbsolutePosition, el.AbsoluteSize
+    return p.X >= a.X - pad and p.X <= a.X + sz.X + pad and p.Y >= a.Y - pad and p.Y <= a.Y + sz.Y + pad
+end
+
+local function beginHold(s, input)
+    local kind = input.UserInputType
+    if kind == UT.Touch then
+        FX.lastTouch = os.clock()
+    elseif os.clock() - FX.lastTouch < 0.4 then
+        return -- мышь, эмулированная после касания: второй раз не запускаем
+    end
+    if s.input then return end -- уже удерживается другим указателем
+    s.input, s.held = input, true
+    if s.opts.onPress then s.opts.onPress(input) end
+    activate(s)
+end
+
+-- отпускание работает, даже если палец ушёл с элемента
+table.insert(fxConns, UserInputService.InputEnded:Connect(function(input)
+    local kind = input.UserInputType
+    if kind ~= UT.MouseButton1 and kind ~= UT.Touch then return end
+    local touches = touchCount()
+    for _, s in pairs(FX.live) do
+        if s.input then
+            if kind == UT.Touch then
+                if s.input == input or (touches == 1 and s.input.UserInputType == UT.Touch) then release(s, "end", input) end
+            elseif s.input.UserInputType == UT.MouseButton1 then
+                release(s, "end", input)
+            end
+        end
+    end
+end))
+
+-- движение с зажатой кнопкой: драг продолжается, пока указатель в зоне элемента
+table.insert(fxConns, UserInputService.InputChanged:Connect(function(input)
+    local kind = input.UserInputType
+    if kind ~= UT.MouseMovement and kind ~= UT.Touch then return end
+    local touches = kind == UT.Touch and touchCount() or 0
+    for _, s in pairs(FX.live) do
+        if s.held and s.input then
+            local follows
+            if kind == UT.MouseMovement then
+                follows = s.input.UserInputType == UT.MouseButton1
+            else
+                follows = s.input == input or touches == 1
+            end
+            if follows then
+                if not inside(s.zone, input.Position, kind == UT.Touch and 14 or 6) then
+                    release(s, "cancel", input)
+                elseif s.opts.onMove then
+                    s.opts.onMove(input)
+                end
+            end
+        end
+    end
+end))
+
+function FX.attach(el, opts)
+    opts = opts or {}
+    local r = opts.radius or 10
+    local s = {
+        el = el, opts = opts, zone = opts.zone or el, held = false, hover = false, input = nil,
+        sc = spring(), gl = spring(), sh = spring(), tn = spring(),
+    }
+    local glowFrame = new("Frame", {
+        Position = UDim2.fromOffset(-3, -3), Size = UDim2.new(1, 6, 1, 6),
+        BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 0,
+    }, el)
+    corner(glowFrame, r + 3)
+    if opts.noGlow then glowFrame.Visible = false end
+    s.halo = stroke(glowFrame, C.glass, 1, 3)
+    s.shine = new("Frame", {
+        Size = UDim2.fromScale(1, 1), BackgroundColor3 = WHITE, BackgroundTransparency = 1, BorderSizePixel = 0,
+    }, el)
+    corner(s.shine, r)
+    if opts.scale ~= false then
+        s.scaleObj = el:FindFirstChildOfClass("UIScale") or new("UIScale", {}, el)
+    end
+
+    el.MouseLeave:Connect(function()
+        -- для элементов с зоной отмену делает InputChanged: драг по соседним вкладкам продолжается
+        if not opts.zone and s.held and s.input and s.input.UserInputType == UT.MouseButton1 then
+            release(s, "cancel")
+        end
+    end)
+    el.InputBegan:Connect(function(input)
+        local kind = input.UserInputType
+        if kind ~= UT.MouseButton1 and kind ~= UT.Touch then return end
+        beginHold(s, input)
+    end)
+    return s
+end
+
+function FX.shutdown()
+    for _, c in ipairs(fxConns) do c:Disconnect() end
+    table.clear(fxConns)
+    if FX.loop then FX.loop:Disconnect() FX.loop = nil end
+    table.clear(FX.live)
+end
+
+local function juice(b, r, fxOpts)
+    local o = fxOpts or {}
+    o.radius = r
+    return FX.attach(b, o)
+end
+
+local function button(parent, text, x, y, w, h, bg, fg, tr, fxOpts)
+    local b = new("TextButton", {
+        Text = text, Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), BorderSizePixel = 0,
+        BackgroundColor3 = bg or C.glass, BackgroundTransparency = tr or (bg and 0 or 0.86),
+        TextColor3 = fg or C.text, Font = FB, TextSize = 14, AutoButtonColor = false,
+    }, parent)
+    corner(b, 10)
+    juice(b, 10, fxOpts)
+    return b
+end
+local function input(parent, x, y, w, h, placeholder)
+    local box = new("TextBox", {
+        Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), BackgroundColor3 = C.deep,
+        BackgroundTransparency = 0.25, BorderSizePixel = 0, Font = FM, TextSize = 14, TextColor3 = C.text, Text = "",
+        PlaceholderText = placeholder or "", PlaceholderColor3 = C.dim, ClearTextOnFocus = false,
+        TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true,
+    }, parent)
+    corner(box, 8)
+    new("UIPadding", { PaddingLeft = UDim.new(0, 9), PaddingRight = UDim.new(0, 9) }, box)
+    local s = stroke(box, C.glass, 0.82)
+    box.Focused:Connect(function() tw(s, 0.15, { Color = C.accent, Transparency = 0 }) end)
+    box.FocusLost:Connect(function() tw(s, 0.2, { Color = C.glass, Transparency = 0.82 }) end)
+    return box
+end
+local function glass(f, r)
+    f.BackgroundColor3, f.BackgroundTransparency = C.glass, 0.93
+    corner(f, r)
+    stroke(f, C.glass, 0.86)
+    return f
+end
+
+-- иконки из прямоугольников на сетке 16x16: {x, y, w, h, радиус}
+local ICONS = {
+    live = { { 1, 6, 3, 4, 2 }, { 6, 2, 3, 12, 2 }, { 11, 5, 3, 6, 2 } },
+    parse = { { 1, 3, 14, 2, 1 }, { 3, 7, 10, 2, 1 }, { 6, 11, 4, 2, 1 } },
+    io = { { 2, 4, 10, 2, 1 }, { 11, 3, 4, 4, 2 }, { 4, 10, 10, 2, 1 }, { 1, 9, 4, 4, 2 } },
+    view = { { 1, 1, 6, 6, 2 }, { 9, 1, 6, 6, 3 }, { 1, 9, 6, 6, 3 }, { 9, 9, 6, 6, 2 } },
+    system = { { 2, 2, 12, 3, 2 }, { 2, 7, 12, 3, 2 }, { 2, 12, 12, 3, 2 } },
+}
+local function drawIcon(parent, name, x, y, color)
+    local parts = {}
+    for _, r in ipairs(ICONS[name]) do
+        local f = frame(parent, x + r[1], y + r[2], r[3], r[4], color)
+        corner(f, r[5])
+        table.insert(parts, f)
+    end
+    return parts
+end
+-- знак: кольцо прицела с точкой
+local function drawMark(parent, x, y, size)
+    local ring = frame(parent, x, y, size, size)
+    corner(ring, size)
+    local s = stroke(ring, C.accent, 0, 2)
+    local d = math.floor(size / 4)
+    local core = frame(ring, (size - d) / 2, (size - d) / 2, d, d, C.accent)
+    corner(core, d)
+    return s
+end
+
+---------------------------------------------------------------------
+-- Окно и лаунчер
+---------------------------------------------------------------------
+local W, H, PAD = 600, 420, 24
+
+assert(gethui, "[CodeSniper] executor has no gethui")
+local gui = new("ScreenGui", {
+    Name = game:GetService("HttpService"):GenerateGUID(false), ResetOnSpawn = false,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling, IgnoreGuiInset = true,
+}, gethui())
+
+local panelPos = UDim2.fromScale(0.5, 0.5)
+local main = new("CanvasGroup", {
+    AnchorPoint = Vector2.new(0.5, 0.5), Position = panelPos, Size = UDim2.fromOffset(W + PAD * 2, H + PAD * 2),
+    BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false,
+}, gui)
+local mainScale = new("UIScale", {}, main)
+for i = 1, 4 do -- мягкая тень
+    local s = frame(main, PAD - i * 4, PAD - i * 4 + 6, W + i * 8, H + i * 8, Color3.new(), 0.91)
+    corner(s, 18 + i * 4)
+end
+local window = frame(main, PAD, PAD, W, H, C.bg, 0.04)
+window.Active = true
+corner(window, 18)
+stroke(window, C.glass, 0.75)
+local bgImage = new("ImageLabel", {
+    Name = "Background", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0,
+    ScaleType = Enum.ScaleType.Crop, ZIndex = 0, Visible = false,
+}, window)
+corner(bgImage, 18)
+
+local ICON = 54
+local icon = new("Frame", {
+    Name = "Launcher", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 46, 0.5, 0),
+    Size = UDim2.fromOffset(ICON, ICON), BackgroundColor3 = C.deep, BackgroundTransparency = 0.08,
+    BorderSizePixel = 0, Active = true, ZIndex = 5,
+}, gui)
+corner(icon, ICON)
+local iconRing = stroke(icon, C.glass, 0.6, 2)
+local iconScale = new("UIScale", { Scale = 0 }, icon)
+drawMark(icon, 14, 14, 26)
+local iconDot = frame(icon, 40, 2, 12, 12, C.live)
+iconDot.Visible = false
+corner(iconDot, 12)
+stroke(iconDot, C.deep, 0, 2)
+FX.attach(icon, { scale = false, radius = ICON, zone = gui })
+
+local function iconCenter()
+    local sz, p = gui.AbsoluteSize, icon.Position
+    return Vector2.new(p.X.Scale * sz.X + p.X.Offset, p.Y.Scale * sz.Y + p.Y.Offset)
+end
+local function clampIcon()
+    local sz, c = gui.AbsoluteSize, iconCenter()
+    local half = ICON / 2 + 2
+    icon.Position = UDim2.fromOffset(math.clamp(c.X, half, sz.X - half), math.clamp(c.Y, half, sz.Y - half))
+end
+
+local fit = 1
+local function refit()
+    local sz = gui.AbsoluteSize
+    if sz.X <= 0 then return end
+    fit = math.clamp(math.min((sz.X - 12) / W, (sz.Y - 12) / H), 0.4, 1)
+    if not animating then mainScale.Scale = fit end
+end
+refit()
+uis(gui:GetPropertyChangedSignal("AbsoluteSize"), function() refit() clampIcon() end)
+
+---------------------------------------------------------------------
+-- Шапка, страницы, док-навигация
+---------------------------------------------------------------------
+local header = frame(window, 0, 0, W, 52)
+header.Active = true
+drawMark(header, 18, 16, 20)
+label(header, "Code Sniper", 48, 0, 140, 52, 18, C.text, FB)
+
+local pill = glass(frame(header, W - 196, 12, 108, 28), 14)
+local dot = frame(pill, 12, 10, 8, 8, C.dim)
+corner(dot, 8)
+local stateLbl = label(pill, "Жду", 28, 0, 74, 28, 14, C.dim, FB)
+local hideBtn = button(header, "–", W - 76, 12, 28, 28)
+local closeBtn = button(header, "×", W - 42, 12, 28, 28, C.err, C.text, 0.75)
+
+local dock = frame(window, 16, H - 54, W - 32, 42, C.deep, 0.3)
+corner(dock, 14)
+
+local TABS = { { "Эфир", "live" }, { "Разбор", "parse" }, { "Ввод", "io" }, { "Вид", "view" }, { "Система", "system" } }
+local pages = {}
+do
+    local tabW = (W - 40) / #TABS
+    local marker = frame(dock, 4, 4, tabW, 34, C.accent, 0.82)
+    local markerScale = new("UIScale", {}, marker)
+    local markerHalo = stroke(marker, C.accent, 1, 2)
+    corner(marker, 11)
+    local buttons, current = {}, 1
+    local function show(i)
+        local dir = i > current and 1 or -1
+        local changed = i ~= current
+        current = i
+        for n, b in ipairs(buttons) do
+            pages[n].Visible = n == i
+            b.text.TextColor3 = n == i and C.text or C.sub
+            for _, p in ipairs(b.icon) do p.BackgroundColor3 = n == i and C.accent or C.dim end
+        end
+        tw(marker, 0.3, { Position = UDim2.fromOffset(4 + (i - 1) * tabW, 4) })
+        if changed then
+            pages[i].Position = UDim2.fromOffset(dir * 28, 56)
+            tw(pages[i], 0.25, { Position = UDim2.fromOffset(0, 56) })
+        end
+    end
+    -- драг линзы: палец/курсор ведёт маркер, отпускание выбирает вкладку под ним
+    local function tabAt(x)
+        local localX = x - dock.AbsolutePosition.X
+        return math.clamp(math.floor((localX - 4) / tabW) + 1, 1, #TABS), localX
+    end
+    local function lensFollow(input)
+        local _, localX = tabAt(input.Position.X)
+        marker.Position = UDim2.fromOffset(math.clamp(localX - tabW / 2, 4, W - 32 - 4 - tabW), 4)
+    end
+    local function dockFX(i)
+        return {
+            zone = dock,
+            noGlow = true,
+            onPress = function()
+                tw(markerScale, 0.2, { Scale = 1.08 }, Enum.EasingStyle.Back)
+                tw(markerHalo, 0.15, { Transparency = 0 })
+            end,
+            onMove = lensFollow,
+            onRelease = function(input, reason)
+                tw(markerScale, 0.35, { Scale = 1 }, Enum.EasingStyle.Back)
+                tw(markerHalo, 0.35, { Transparency = 1 })
+                local target = current
+                if reason == "end" and input and inside(dock, input.Position, 14) then
+                    target = tabAt(input.Position.X)
+                end
+                -- show идемпотентен: если клик тоже сработает на этой вкладке, ничего не сломается
+                show(target)
+            end,
+        }
+    end
+    for i, t in ipairs(TABS) do
+        local b = button(dock, "", 4 + (i - 1) * tabW, 4, tabW, 34, C.glass, C.text, 1, dockFX(i))
+        buttons[i] = { icon = drawIcon(b, t[2], tabW / 2 - 34, 9, C.dim), text = label(b, t[1], tabW / 2 - 12, 0, 62, 34, 14, C.sub, FB) }
+        pages[i] = frame(window, 0, 56, W, H - 118)
+        b.MouseButton1Click:Connect(function() show(i) end)
+    end
+    show(1)
+end
+
+---------------------------------------------------------------------
+-- Эфир: пойманный код, управление, журнал
+---------------------------------------------------------------------
+local homePage = pages[1]
+local hero = glass(frame(homePage, 16, 2, 270, 142), 16)
+local stateDot = frame(hero, 16, 18, 10, 10, C.dim)
+corner(stateDot, 10)
+label(hero, "Последний код", 34, 13, 200, 20, 13, C.sub)
+local lastLbl = label(hero, "жду", 16, 40, 238, 44, 34, C.sub, MONO)
+lastLbl.TextScaled = true
+new("UITextSizeConstraint", { MaxTextSize = 34, MinTextSize = 14 }, lastLbl)
+local statusText = label(hero, "Жду сообщение админа", 16, 90, 238, 34, 13, C.sub)
+statusText.TextWrapped = true
+local timerTrack = frame(hero, 16, 130, 238, 4, C.deep, 0.2)
+corner(timerTrack, 4)
+timerTrack.Visible = false
+local timerFill = frame(timerTrack, 0, 0, 238, 4, C.live)
+corner(timerFill, 4)
+
+local statusKind, statusBase = "idle", "Жду сообщение админа"
+local feedbackId, feedbackUntil = 0, 0
+local function setStatus(kind, base)
+    statusKind, statusBase = kind, base
+    feedbackId += 1
+    feedbackUntil = 0
+    statusText.Text = base
+    statusText.TextColor3 = C.sub
+    local col = kind == "idle" and C.dim or (kind == "collect" and C.live or C.ok)
+    dot.BackgroundColor3, stateLbl.TextColor3, stateDot.BackgroundColor3 = col, col, col
+    stateLbl.Text = kind == "collect" and "Ловлю" or (kind == "ok" and "Готово" or "Жду")
+    iconDot.Visible = kind ~= "idle"
+    iconRing.Color = kind == "idle" and C.glass or col
+end
+
+local function feedback(message, color)
+    feedbackId += 1
+    local id = feedbackId
+    feedbackUntil = os.clock() + 3
+    statusText.Text, statusText.TextColor3 = message, color
+    task.delay(3, function()
+        if id == feedbackId then setStatus(statusKind, statusBase) end
+    end)
+end
+
+local startBtn = button(homePage, "", 16, 154, 270, 44, C.accent, C.accentText)
+startBtn.TextSize = 16
+local function refreshStartBtn()
+    startBtn.Text = collecting and "Остановить ловлю" or "Ловить слова"
+    tw(startBtn, 0.2, { BackgroundColor3 = collecting and C.live or C.accent })
+end
+refreshStartBtn()
+
+local manualBox = input(homePage, 16, 208, 184, 36, "Код вручную")
+local manualBtn = button(homePage, "Ввести код", 208, 208, 78, 36)
+
+local logCard = glass(frame(homePage, 296, 2, 288, 298), 16)
+label(logCard, "Журнал", 14, 8, 200, 22, 15, C.text, FB)
+local logBody = new("ScrollingFrame", {
+    Position = UDim2.fromOffset(8, 36), Size = UDim2.fromOffset(272, 254), BackgroundColor3 = C.deep,
+    BackgroundTransparency = 0.3, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.glass,
+    CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, logCard)
+corner(logBody, 10)
+new("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, logBody)
+new("UIPadding", { PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6), PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, logBody)
+logBody:GetPropertyChangedSignal("AbsoluteCanvasSize"):Connect(function()
+    logBody.CanvasPosition = Vector2.new(0, math.max(0, logBody.AbsoluteCanvasSize.Y - logBody.AbsoluteWindowSize.Y))
+end)
+
+local logIndex, logEntries = 0, {}
+local function log(text, color)
+    logIndex += 1
+    local e = label(logBody, tostring(text), 0, 0, 0, 16, 12, color or C.ok, MONO)
+    e.Size = UDim2.new(1, -4, 0, 16)
+    e.LayoutOrder = logIndex
+    table.insert(logEntries, e)
+    while #logEntries > CONFIG.LogLines do
+        local old = table.remove(logEntries, 1)
+        if old then old:Destroy() end
+    end
+end
+
+---------------------------------------------------------------------
+-- Компоненты настроек
+---------------------------------------------------------------------
+local refreshers = {}
+local function refreshAll()
+    for _, fn in ipairs(refreshers) do fn() end
+end
+local waitingKey = false
+local ROW = 256 -- внутренняя ширина карточки
+
+local function columns(page)
+    local scroll = new("ScrollingFrame", {
+        Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
+        ScrollBarImageColor3 = C.glass, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ScrollingDirection = Enum.ScrollingDirection.Y,
+    }, page)
+    local out = {}
+    for i, x in ipairs({ 16, 304 }) do
+        local col = frame(scroll, x, 2, 280, 0)
+        col.AutomaticSize = Enum.AutomaticSize.Y
+        new("UIListLayout", { Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder }, col)
+        new("UIPadding", { PaddingBottom = UDim.new(0, 6) }, col)
+        out[i] = col
+    end
+    return out[1], out[2], scroll
+end
+
+local cardOrder = 0
+local function card(column, title)
+    cardOrder += 1
+    local c = glass(frame(column, 0, 0, 280, 0), 14)
+    c.AutomaticSize, c.LayoutOrder = Enum.AutomaticSize.Y, cardOrder
+    new("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, c)
+    new("UIPadding", { PaddingTop = UDim.new(0, 10), PaddingBottom = UDim.new(0, 12), PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) }, c)
+    local n = 0
+    local function row(h)
+        n += 1
+        local r = frame(c, 0, 0, ROW, h)
+        r.LayoutOrder = n
+        return r
+    end
+    label(row(20), title, 0, 0, ROW, 20, 15, C.text, FB)
+    return row
+end
+
+local function toggle(row, text, key)
+    local r = row(24)
+    local name = label(r, text, 0, 0, ROW - 46, 24)
+    local track = button(r, "", ROW - 40, 2, 40, 20, C.deep)
+    track:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(1, 0)
+    local knob = frame(track, 3, 3, 14, 14, C.text)
+    corner(knob, 14)
+    local function show()
+        local on = CONFIG[key]
+        tw(track, 0.18, { BackgroundColor3 = on and C.accent or C.deep })
+        tw(knob, 0.22, { Position = UDim2.fromOffset(on and 23 or 3, 3), BackgroundColor3 = on and C.accentText or C.sub }, Enum.EasingStyle.Back)
+    end
+    if key == "AutoRedeem" and not firesignal then
+        name.Text, name.TextColor3 = "Ввод недоступен: нет firesignal", C.sub
+    end
+    track.MouseButton1Click:Connect(function()
+        if key == "AutoRedeem" and not firesignal then return end
+        CONFIG[key] = not CONFIG[key]
+        refreshAll()
+    end)
+    table.insert(refreshers, show)
+    show()
+end
+
+local drag -- активный ползунок
+local function slider(row, text, key, minV, maxV, integer)
+    local r = row(42)
+    local name = label(r, text, 0, 0, ROW - 62, 22)
+    local box = input(r, ROW - 56, 0, 56, 22)
+    box.TextXAlignment = Enum.TextXAlignment.Center
+    local hit = new("TextButton", { Text = "", BackgroundTransparency = 1, Position = UDim2.fromOffset(0, 24), Size = UDim2.fromOffset(ROW, 18) }, r)
+    FX.attach(hit, { scale = false, radius = 6, zone = r })
+    local track = frame(hit, 6, 7, ROW - 12, 4, C.deep)
+    corner(track, 4)
+    local fill = frame(track, 0, 0, 0, 4, C.accent)
+    corner(fill, 4)
+    local knob = frame(track, 0, -4, 12, 12, C.text)
+    knob.AnchorPoint = Vector2.new(0.5, 0)
+    corner(knob, 12)
+    local function disabled() return key == "MaxWords" and CONFIG.Progressive end
+    local function show()
+        local a = math.clamp((CONFIG[key] - minV) / (maxV - minV), 0, 1)
+        box.Text = string.format("%g", CONFIG[key])
+        fill.Size = UDim2.new(a, 0, 1, 0)
+        knob.Position = UDim2.new(a, 0, 0, -4)
+        local off = disabled()
+        box.TextEditable = not off
+        box.TextTransparency = off and 0.6 or 0
+        name.TextColor3 = off and C.dim or C.text
+        fill.BackgroundTransparency, knob.BackgroundTransparency = off and 0.7 or 0, off and 0.7 or 0
+    end
+    local function fromX(x)
+        local a = math.clamp((x - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
+        local step = maxV <= 2 and 0.05 or 1
+        local v = math.floor((minV + a * (maxV - minV)) / step + 0.5) * step
+        CONFIG[key] = math.clamp(v, minV, maxV)
+        refreshAll()
+    end
+    hit.InputBegan:Connect(function(i)
+        if disabled() then return end
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            local scroll = hit:FindFirstAncestorOfClass("ScrollingFrame")
+            scroll.ScrollingEnabled = false
+            drag = { move = fromX, scroll = scroll }
+            fromX(i.Position.X)
+        end
+    end)
+    box.FocusLost:Connect(function()
+        local n = tonumber((string.gsub(box.Text, ",", "."))) or CONFIG[key]
+        if integer then n = math.floor(n) end
+        CONFIG[key] = math.clamp(n, minV, maxV)
+        refreshAll()
+    end)
+    table.insert(refreshers, show)
+    show()
+end
+uis(UserInputService.InputChanged, function(i)
+    if drag and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+        drag.move(i.Position.X)
+    end
+end)
+uis(UserInputService.InputEnded, function(i)
+    if drag and (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then
+        drag.scroll.ScrollingEnabled = true
+        drag = nil
+    end
+end)
+
+local function textField(row, text, key, placeholder)
+    local r = row(52)
+    label(r, text, 0, 0, ROW, 18, 13, C.sub)
+    local box = input(r, 0, 22, ROW, 30, placeholder)
+    local function show() box.Text = CONFIG[key] end
+    box.FocusLost:Connect(function()
+        -- фраза не может быть пустой, ссылки и списки могут
+        CONFIG[key] = (box.Text == "" and key == "Trigger") and DEFAULTS[key] or box.Text
+        refreshAll()
+    end)
+    table.insert(refreshers, show)
+    show()
+end
+local function action(row, text, bg, fg)
+    local b = button(row(34), text, 0, 0, ROW, 34, bg, fg)
+    return b
+end
+
+-- мини-карточка быстрого доступа на главной
+do
+    local quick = glass(frame(homePage, 16, 254, 270, 46), 14)
+    local function row(h) return frame(quick, 7, 11, ROW, h) end
+    toggle(row, "Вводить код сразу", "AutoRedeem")
+end
+
+---------------------------------------------------------------------
+-- Разбор
+---------------------------------------------------------------------
+do
+    local left, right = columns(pages[2])
+    local row = card(left, "Распознавание")
+    textField(row, "Фраза перед кодом", "Trigger")
+    textField(row, "Пропускать эти слова после фразы", "Ignore", "через запятую")
+    textField(row, "Сообщения с этими словами не код", "Junk", "через запятую")
+    slider(row, "Максимум слов в сообщении", "MaxMsgWords", 1, 100, true)
+    toggle(row, "Склеивать все слова", "TakeAll")
+    slider(row, "Ждать допечатку, с", "Settle", 0.05, 2)
+    toggle(row, "Готовый текст читать сразу", "Instant")
+
+    row = card(right, "Сбор частей")
+    toggle(row, "Ждать код после фразы", "WaitNext")
+    toggle(row, "Пробовать после каждой части", "Progressive")
+    slider(row, "Частей в коде", "MaxWords", 1, 50, true)
+    slider(row, "Лимит частей", "MaxParts", 1, 50, true)
+    slider(row, "Ждать продолжение, с", "WaitTime", 1, 600)
+
+    row = card(right, "Пропуск частей")
+    textField(row, "Не нажимать на частях №", "SkipParts", "например 1, 2")
+    slider(row, "Нажать после тишины, с", "FlushAfter", 0, 60)
+end
+
+---------------------------------------------------------------------
+-- Ввод и источники
+---------------------------------------------------------------------
+do
+    local left, right = columns(pages[3])
+    local row = card(left, "Ввод кода")
+    toggle(row, "Вводить код сразу", "AutoRedeem")
+    toggle(row, "Ловля на всех аккаунтах", "Sync")
+    slider(row, "Пауза между вводами, с", "Cooldown", 0, 60)
+    slider(row, "Не повторять код, с", "Dedup", 0, 600)
+
+    row = card(right, "Откуда читать")
+    toggle(row, "Сообщения админа (сверху)", "SrcAdmin")
+    toggle(row, "Системные уведомления", "SrcSystem")
+    toggle(row, "Системный чат", "SrcChat")
+    toggle(row, "Другие окна (только с фразой)", "SrcOther")
+end
+
+---------------------------------------------------------------------
+-- Вид: фон и окно
+---------------------------------------------------------------------
+do
+    local left, right = columns(pages[4])
+    local row = card(left, "Фон")
+    textField(row, "Ссылка на картинку (png/jpg)", "BgUrl")
+    textField(row, "ID картинки из Roblox", "BgId")
+    slider(row, "Затемнение картинки, %", "BgDim", 0, 95, true)
+    -- снимок Hubble Ultra Deep Field 2014 (NASA/ESA), Wikimedia Commons
+    local SPACE = "https://upload.wikimedia.org/wikipedia/commons/thumb/6/69/NASA-HS201427a-HubbleUltraDeepField2014-20140603.jpg/960px-NASA-HS201427a-HubbleUltraDeepField2014-20140603.jpg"
+    local spaceBtn = action(row, "Поставить космос (Hubble)")
+    local clearBtn = action(row, "Убрать фон")
+    spaceBtn.MouseButton1Click:Connect(function() CONFIG.BgUrl = SPACE refreshAll() end)
+    clearBtn.MouseButton1Click:Connect(function() CONFIG.BgUrl, CONFIG.BgId = "", "" refreshAll() end)
+
+    local loadedKey, image = "", ""
+    local function show()
+        bgImage.Image = image
+        bgImage.Visible = image ~= ""
+        bgImage.ImageTransparency = CONFIG.BgDim / 100
+        dock.BackgroundTransparency = image ~= "" and 0.45 or 0.3
+    end
+    local function fromUrl(url)
+        local asset = getcustomasset or getsynasset
+        assert(asset and writefile, "нет getcustomasset / writefile")
+        local body
+        if request then
+            local res = request({ Url = url, Method = "GET", Headers = { ["User-Agent"] = "CodeSniper/7.0" } })
+            assert(res.StatusCode == 200, "HTTP " .. tostring(res.StatusCode))
+            body = res.Body
+        else
+            body = game:HttpGet(url)
+        end
+        local ext = (string.sub(body, 2, 4) == "PNG" and "png") or (string.sub(body, 1, 2) == "\255\216" and "jpg")
+        assert(ext, "по ссылке не png и не jpg")
+        -- новое имя на каждую картинку, иначе экзекутор отдаёт старую из кэша
+        local name = "sniper_bg_" .. #body .. "." .. ext
+        writefile(name, body)
+        return asset(name)
+    end
+    local function applyBg()
+        local url = CONFIG.BgUrl
+        local id = string.match(CONFIG.BgId, "%d+")
+        local key = url ~= "" and url or (id or "")
+        if key == loadedKey then show() return end
+        loadedKey, image = key, ""
+        show()
+        task.spawn(function()
+            local result = ""
+            if url ~= "" then
+                local ok, res = pcall(fromUrl, url)
+                if ok then result = res else log("фон: " .. tostring(res), C.err) end
+            elseif id then
+                result = "rbxassetid://" .. id
+                -- ID декали не равен ID картинки, достаём Texture
+                local ok, objects = pcall(function() return game:GetObjects("rbxassetid://" .. id) end)
+                if ok and objects and objects[1] and objects[1]:IsA("Decal") then
+                    result = objects[1].Texture
+                elseif not ok then
+                    result = "rbxthumb://type=Asset&id=" .. id .. "&w=420&h=420"
+                end
+            end
+            if loadedKey == key then image = result show() end
+        end)
+    end
+    table.insert(refreshers, applyBg)
+    applyBg()
+
+    row = card(right, "Окно")
+    local r = row(30)
+    label(r, "Клавиша открытия", 0, 0, 130, 30)
+    local keyBtn = button(r, "", ROW - 120, 0, 120, 30)
+    local function showKey() keyBtn.Text = waitingKey and "Нажмите клавишу" or CONFIG.Key end
+    keyBtn.MouseButton1Click:Connect(function()
+        waitingKey = true
+        showKey()
+    end)
+    table.insert(refreshers, showKey)
+    showKey()
+    toggle(row, "Анимация открытия", "Anim")
+    slider(row, "Длительность анимации, с", "AnimDur", 0.05, 1)
+    slider(row, "Строк в логе", "LogLines", 10, 300, true)
+    toggle(row, "Показывать анонсы в логе", "Debug")
+    label(row(18), "Insert тоже открывает и скрывает окно", 0, 0, ROW, 18, 12, C.dim)
+end
+
+---------------------------------------------------------------------
+-- Система: файл настроек и проверка
+---------------------------------------------------------------------
+do
+    local HttpService = game:GetService("HttpService")
+    local left, right, scroll = columns(pages[5])
+    local row = card(left, "Конфиг")
+    local saveBtn = action(row, "Сохранить настройки", C.accent, C.accentText)
+    local loadBtn = action(row, "Загрузить настройки")
+    local resetBtn = action(row, "Вернуть стандартные", C.err)
+    resetBtn.BackgroundTransparency = 0.75
+
+    row = card(right, "Диагностика")
+    local testBtn = action(row, "Отправить TEST123")
+    local spyBtn = action(row, "Записать тексты (60 с)")
+    toggle(row, "Тест при покупке брейнрота", "BuyTest")
+
+    local result = label(scroll, "", 16, 230, W - 32, 36, 14, C.live)
+    result.TextWrapped = true
+
+    spyBtn.MouseButton1Click:Connect(function()
+        local env = getgenv and getgenv() or _G
+        if env.SniperSpy then
+            env.SniperSpy(60)
+            result.Text = "Пишу 60 с, потом sniper_spy.txt в workspace"
+        end
+    end)
+    local function apply(message)
+        if not firesignal then CONFIG.AutoRedeem = false end
+        refreshAll()
+        result.Text = message
+    end
+    saveBtn.MouseButton1Click:Connect(function()
+        if not writefile then result.Text = "Executor не умеет сохранять файлы" return end
+        local ok = pcall(function() writefile(CONFIG_FILE, HttpService:JSONEncode(CONFIG)) end)
+        result.Text = ok and "Настройки сохранены" or "Не удалось записать файл"
+    end)
+    loadBtn.MouseButton1Click:Connect(function()
+        local ok, data = pcall(function() return HttpService:JSONDecode(readfile(CONFIG_FILE)) end)
+        if not ok or type(data) ~= "table" then result.Text = "Сначала сохраните настройки" return end
+        for key, def in pairs(DEFAULTS) do
+            if type(data[key]) == type(def) then CONFIG[key] = data[key] end
+        end
+        apply("Настройки загружены")
+    end)
+    resetBtn.MouseButton1Click:Connect(function()
+        for key, def in pairs(DEFAULTS) do CONFIG[key] = def end
+        apply("Стандартные настройки возвращены")
+    end)
+    testBtn.MouseButton1Click:Connect(function()
+        local env = getgenv and getgenv() or _G
+        if env.SniperTest then
+            env.SniperTest(CONFIG.Trigger .. " TEST123")
+            result.Text = "Отправлено. Ответ смотрите во вкладке «Эфир»"
+        end
+    end)
+end
+
+---------------------------------------------------------------------
+-- Открытие/закрытие: окно вылетает из лаунчера и втягивается обратно
+---------------------------------------------------------------------
+local function collapsed()
+    local c = iconCenter()
+    return { Position = UDim2.fromOffset(c.X, c.Y), GroupTransparency = 1 }
+end
+
+local function openPanel()
+    if animating or isOpen then return end
+    main.Visible = true
+    if not CONFIG.Anim then
+        main.Position, main.GroupTransparency, mainScale.Scale, isOpen = panelPos, 0, fit, true
+        return
+    end
+    animating = true
+    local from = collapsed()
+    main.Position, main.GroupTransparency, mainScale.Scale = from.Position, 1, fit * 0.15
+    tw(mainScale, CONFIG.AnimDur * 1.3, { Scale = fit }, Enum.EasingStyle.Back)
+    tw(main, CONFIG.AnimDur * 1.3, { Position = panelPos, GroupTransparency = 0 }).Completed:Connect(function()
+        isOpen, animating = true, false
+        mainScale.Scale = fit
+    end)
+end
+
+local function closePanel()
+    if animating or not isOpen then return end
+    panelPos = main.Position
+    if not CONFIG.Anim then
+        main.Visible, isOpen = false, false
+        return
+    end
+    animating = true
+    tw(mainScale, CONFIG.AnimDur, { Scale = fit * 0.15 }, Enum.EasingStyle.Quart, Enum.EasingDirection.In)
+    tw(main, CONFIG.AnimDur, collapsed(), Enum.EasingStyle.Quart, Enum.EasingDirection.In).Completed:Connect(function()
+        main.Visible = false
+        isOpen, animating = false, false
+    end)
+end
+
+local function togglePanel()
+    if isOpen then closePanel() else openPanel() end
+end
+
+hideBtn.MouseButton1Click:Connect(closePanel)
+uis(UserInputService.InputBegan, function(input, processed)
+    if waitingKey and input.UserInputType == Enum.UserInputType.Keyboard then
+        waitingKey = false
+        CONFIG.Key = input.KeyCode.Name
+        refreshAll()
+        return
+    end
+    if not processed and (input.KeyCode.Name == CONFIG.Key or input.KeyCode == Enum.KeyCode.Insert) then togglePanel() end
+end)
+
+---------------------------------------------------------------------
+-- Лаунчер: перетаскивание, клик, наведение
+---------------------------------------------------------------------
+do
+    local down, moved, hovering = false, false, false
+    local dragStart, startPos
+    local function updateScale()
+        tw(iconScale, 0.14, { Scale = down and 0.9 or (hovering and 1.1 or 1) })
+    end
+    icon.MouseEnter:Connect(function() hovering = true updateScale() end)
+    icon.MouseLeave:Connect(function() hovering = false updateScale() end)
+    icon.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            down, moved, dragStart, startPos = true, false, input.Position, icon.Position
+            updateScale()
+        end
+    end)
+    uis(UserInputService.InputChanged, function(input)
+        if down and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local d = input.Position - dragStart
+            if d.Magnitude > 6 then moved = true end
+            if moved then
+                icon.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end
+    end)
+    uis(UserInputService.InputEnded, function(input)
+        if down and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+            down = false
+            updateScale()
+            if moved then clampIcon() else togglePanel() end
+        end
+    end)
+end
+
+---------------------------------------------------------------------
+-- Перетаскивание окна за шапку
+---------------------------------------------------------------------
+do
+    local dragging, dragStart, startPos
+    header.InputBegan:Connect(function(input)
+        if animating then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging, dragStart, startPos = true, input.Position, main.Position
+        end
+    end)
+    uis(UserInputService.InputChanged, function(input)
+        if dragging and not animating and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local d, sz = input.Position - dragStart, gui.AbsoluteSize
+            -- шапка всегда остаётся в пределах экрана
+            local x = math.clamp(startPos.X.Scale * sz.X + startPos.X.Offset + d.X, 60, sz.X - 60)
+            local y = math.clamp(startPos.Y.Scale * sz.Y + startPos.Y.Offset + d.Y, H * fit / 2, sz.Y + H * fit / 2 - 52)
+            main.Position = UDim2.fromOffset(x, y)
+            panelPos = main.Position
+        end
+    end)
+    uis(UserInputService.InputEnded, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+end
+
+-- таймер сбора: полоса и секунды
+task.spawn(function()
+    while gui.Parent do
+        local timed = collecting and not manualMode and statusKind == "collect"
+        timerTrack.Visible = timed
+        if timed then
+            local left = math.max(0, deadline - os.clock())
+            timerFill.Size = UDim2.new(math.clamp(left / CONFIG.WaitTime, 0, 1), 0, 1, 0)
+            if os.clock() >= feedbackUntil then
+                statusText.Text = statusBase .. "  (" .. math.ceil(left) .. " с)"
+            end
+        end
+        task.wait(0.1)
+    end
+end)
+
+---------------------------------------------------------------------
+-- Ввод кода
+---------------------------------------------------------------------
+local lastCode, lastCodeTime, lastAnyTime = nil, -math.huge, -math.huge
+local seenAt -- когда пришёл текст, из которого сейчас берём код
+
+local function redeem(code, source, force)
+    local box, confirm = codesUi()
+    if not (firesignal and box and confirm) then
+        warn("[sniper] окно Codes / firesignal недоступны")
+        feedback(firesignal and "Не вижу окно кодов в игре" or "Нет firesignal, ввести не могу", C.err)
+        log("Окно Codes / firesignal недоступны", C.err)
+        return
+    end
+    local now = os.clock()
+    if not force then
+        if now - lastAnyTime < CONFIG.Cooldown then return end
+        if code == lastCode and now - lastCodeTime < CONFIG.Dedup then return end
+    end
+    lastCode, lastCodeTime, lastAnyTime = code, now, now
+
+    box.Text = code
+    local ok, err = pcall(press, confirm)
+    local ms = seenAt and string.format(" за %d мс", (os.clock() - seenAt) * 1000) or ""
+    lastLbl.Text, lastLbl.TextColor3, stateDot.BackgroundColor3 = code, C.text, C.ok
+    if ok then
+        print("[sniper] отправка:", code)
+        feedback("Отправил в игру", C.ok)
+        log("Отправка: " .. code .. (source and (" (" .. source .. ")") or "") .. ms, C.info)
+    else
+        warn("[sniper] ошибка:", err)
+        feedback("Не получилось нажать Confirm, см. F9", C.err)
+        log("Ошибка: " .. tostring(err), C.err)
+    end
+end
+
+local function submitManual()
+    local code = cleanCode(manualBox.Text)
+    if not code then feedback("Сначала введите код", C.warn) return end
+    manualBox.Text = ""
+    redeem(code, "вручную", true)
+end
+manualBtn.MouseButton1Click:Connect(submitManual)
+manualBox.FocusLost:Connect(function(enter) if enter then submitManual() end end)
+
+---------------------------------------------------------------------
+-- Сбор частей
+---------------------------------------------------------------------
+local function stopCollecting(reason, color)
+    if collecting and reason then log(reason, color or C.warn) end
+    local was = collecting
+    collecting = false
+    manualMode = false
+    collected = {}
+    collectId += 1
+    refreshStartBtn()
+    if was and statusKind == "collect" then setStatus("idle", "Жду сообщение админа") end
+end
+
+local function armTimeout()
+    collectId += 1
+    deadline = os.clock() + CONFIG.WaitTime
+    if manualMode then return end
+    local id = collectId
+    task.delay(CONFIG.WaitTime, function()
+        if collecting and collectId == id then
+            stopCollecting("время ожидания истекло")
+        end
+    end)
+end
+
+local flushId = 0
+
+local function startCollecting(manual)
+    flushId += 1
+    collecting = true
+    manualMode = manual
+    collected = {}
+    armTimeout()
+    refreshStartBtn()
+    setStatus("collect", manual and "Жду слова админа…" or "Жду продолжение…")
+end
+
+local function tryCollected(source)
+    redeem(table.concat(collected), source, true)
+end
+
+local function isSkipped(n)
+    for num in string.gmatch(CONFIG.SkipParts, "%d+") do
+        if tonumber(num) == n then return true end
+    end
+    return false
+end
+
+-- вписать в поле игры без нажатия Confirm
+local function fillOnly(code, n)
+    local box = codesUi()
+    if box then box.Text = code end
+    lastLbl.Text, lastLbl.TextColor3, stateDot.BackgroundColor3 = code, C.text, C.warn
+    feedback("Вписал, не нажимаю (часть " .. n .. ")", C.warn)
+    print("[sniper] вписано без отправки:", code)
+    if CONFIG.FlushAfter > 0 then
+        local id = flushId
+        task.delay(CONFIG.FlushAfter, function()
+            if id == flushId and gui.Parent then redeem(code, "после паузы", true) end
+        end)
+    end
+end
+
+local function addPart(word, source)
+    flushId += 1
+    table.insert(collected, word)
+    armTimeout()
+    local n = #collected
+    local joined = table.concat(collected)
+
+    if CONFIG.Progressive then
+        local skipped = isSkipped(n)
+        if CONFIG.AutoRedeem and not skipped then tryCollected(source or ("часть " .. n)) end
+        setStatus("collect", "Сбор: " .. table.concat(collected, " + ") .. " = " .. joined .. " (часть " .. n .. ")")
+        if CONFIG.AutoRedeem and skipped then fillOnly(joined, n) end
+        log("часть " .. n .. ": " .. word .. "  =  " .. joined, C.part)
+        if n >= CONFIG.MaxParts then stopCollecting("лимит частей (" .. CONFIG.MaxParts .. ")") end
+    else
+        if n >= CONFIG.MaxWords then
+            collecting = false
+            manualMode = false
+            collected = {}
+            collectId += 1
+            refreshStartBtn()
+            setStatus("idle", "Жду сообщение админа")
+            if CONFIG.AutoRedeem then redeem(joined, "сбор анонсов") end
+            log("часть " .. n .. "/" .. CONFIG.MaxWords .. ": " .. word, C.part)
+            log("найден: " .. joined, C.yellow)
+        else
+            setStatus("collect", "Сбор: часть " .. n .. "/" .. CONFIG.MaxWords)
+            log("часть " .. n .. "/" .. CONFIG.MaxWords .. ": " .. word, C.part)
+        end
+    end
+end
+
+-- синхронизация кнопки между окнами через общий workspace экзекутора
+local SYNC_FILE = "codesniper_sync.json"
+local Http = game:GetService("HttpService")
+local myId = Http:GenerateGUID(false)
+
+local function readSync()
+    local ok, data = pcall(function() return Http:JSONDecode(readfile(SYNC_FILE)) end)
+    return ok and type(data) == "table" and data or nil
+end
+
+local function sendSync(cmd)
+    if not (CONFIG.Sync and writefile) then return end
+    local ok, err = pcall(function()
+        writefile(SYNC_FILE, Http:JSONEncode({ id = Http:GenerateGUID(false), from = myId, cmd = cmd, t = os.time() }))
+    end)
+    if not ok then log("синхронизация: " .. tostring(err), C.err) end
+end
+
+local function setCatching(on, reason)
+    if on == collecting then return end
+    if on then
+        startCollecting(true)
+        log("жду слова (" .. reason .. ")", C.yellow)
+    else
+        flushId += 1
+        stopCollecting("сбор остановлен (" .. reason .. ")", C.yellow)
+    end
+end
+
+startBtn.MouseButton1Click:Connect(function()
+    local on = not collecting
+    sendSync(on and "start" or "stop")
+    setCatching(on, "кнопка")
+end)
+
+if readfile and writefile then
+    local first = readSync()
+    local seen = first and first.id
+    task.spawn(function()
+        while gui.Parent do
+            if CONFIG.Sync then
+                local data = readSync()
+                if data and data.id ~= seen then
+                    seen = data.id
+                    if data.from ~= myId and os.time() - (tonumber(data.t) or 0) <= 5 then
+                        setCatching(data.cmd == "start", "другой аккаунт")
+                    end
+                end
+            end
+            task.wait(0.1)
+        end
+    end)
+end
+
+---------------------------------------------------------------------
+-- Обработка анонсов
+---------------------------------------------------------------------
+local conns = {}
+local function track(c) table.insert(conns, c) end
+
+local function partFrom(clean, useIgnore)
+    local low = string.lower(clean)
+    for _, word in ipairs(listOf(CONFIG.Junk)) do
+        if string.find(low, word, 1, true) then return nil, "junk: " .. word end
+    end
+    local body = bodyOf(clean)
+    local _, count = string.gsub(body, "%S+", "")
+    if count > CONFIG.MaxMsgWords then return nil, "слов " .. count .. " > " .. CONFIG.MaxMsgWords end
+    local words = wordsOf(body, useIgnore)
+    if #words == 0 then return nil, "нет латиницы/цифр" end
+    if CONFIG.TakeAll then return table.concat(words) end
+    return words[#words]
+end
+
+local function takePart(clean, useIgnore)
+    local w, why = partFrom(clean, useIgnore)
+    if w then
+        addPart(w)
+    else
+        print("[sniper] пропуск (" .. why .. "):", clean)
+        log("пропуск (" .. why .. "): " .. clean, C.dim)
+    end
+end
+
+local function hasTriggerIn(clean)
+    local trig = string.lower(CONFIG.Trigger)
+    return trig ~= "" and string.find(string.lower(clean), trig, 1, true) ~= nil
+end
+
+local function handle(clean)
+    -- «Начать сразу»: Ignore не применяется, триггер не сбрасывает сбор
+    if collecting and manualMode then
+        takePart(clean, false)
+        return
+    end
+
+    if hasTriggerIn(clean) then
+        local code = extractAfterTrigger(clean)
+        if code then
+            print("[sniper] КОД:", code)
+            if CONFIG.Progressive then
+                startCollecting(false)
+                log("найден: " .. code, C.yellow)
+                addPart(code, "анонс")
+            else
+                if CONFIG.AutoRedeem then redeem(code, "анонс") end
+                stopCollecting()
+                log("найден: " .. code, C.yellow)
+            end
+        elseif CONFIG.WaitNext then
+            print("[sniper] триггер без кода, жду части")
+            startCollecting(false)
+            log(CONFIG.Progressive and "триггер без кода: жду части…"
+                or ("жду " .. CONFIG.MaxWords .. " анонс(ов) с кодом…"), C.yellow)
+        end
+        return
+    end
+
+    if collecting then takePart(clean, true) end
+end
+
+local recent = {}
+local function feed(source, text)
+    if not gui.Parent then return end
+    local clean = stripTags(text)
+    if not string.find(clean, "%S") then return end
+    local now = os.clock()
+    if recent[clean] and now - recent[clean] < 0.6 then return end
+    recent[clean] = now
+
+    task.defer(print, "[sniper] анонс (" .. source .. "):", clean)
+    if CONFIG.Debug then log("анонс: " .. clean, C.dim) end
+    handle(clean)
+end
+
+local function hookLabel(v, isNew)
+    if not v:IsA("TextLabel") or v:FindFirstAncestor("Codes") then return end
+    local isAdmin = v:FindFirstAncestor("TopNotification") ~= nil
+    local isSystem = not isAdmin and v:FindFirstAncestor("Notification") ~= nil
+    local source = isAdmin and "admin" or (isSystem and "system" or v:GetFullName())
+    local pending, token, since = nil, 0, 0
+    local sent, sentAt, typing = nil, 0, false
+
+    local function flush()
+        local text = pending
+        pending = nil
+        if not text then return end
+        sent, sentAt = text, os.clock()
+        seenAt = since
+        if isAdmin then
+            if CONFIG.SrcAdmin then feed(source, text) end
+        elseif isSystem then
+            if CONFIG.SrcSystem then feed(source, text) end
+        elseif CONFIG.SrcOther and hasTriggerIn(text) then
+            feed(source, text)
+        end
+        seenAt = nil
+    end
+
+    -- готовый текст уходит сразу; лейбл, пойманный на печати по буквам, дальше ждёт Settle
+    local function read()
+        local text = stripTags(v.Text)
+        local now = os.clock()
+        if sent and now - sentAt < 1 and #text > #sent and string.sub(text, 1, #sent) == sent then typing = true end
+        token += 1
+        local mine = token
+        if string.find(text, "%S") then
+            if pending and string.sub(text, 1, #pending) ~= pending then flush() end
+            local fresh = pending == nil
+            if fresh then since = now end
+            pending = text
+            if fresh and CONFIG.Instant and not typing and (utf8.len(text) or 0) >= 3 then
+                flush()
+                return
+            end
+        end
+        task.delay(CONFIG.Settle, function()
+            if mine == token then flush() end
+        end)
+    end
+    track(v:GetPropertyChangedSignal("Text"):Connect(read))
+    if isNew then task.defer(read) end
+end
+
+for _, v in ipairs(playerGui:GetDescendants()) do hookLabel(v, false) end
+track(playerGui.DescendantAdded:Connect(function(v) hookLabel(v, true) end))
+track(TextChatService.MessageReceived:Connect(function(msg)
+    if not CONFIG.SrcChat or msg.TextSource then return end
+    local text = stripTags(msg.Text)
+    if (collecting and manualMode) or hasTriggerIn(text) then feed("chat", text) end
+end))
+
+-- самопроверка: поддельный анонс проходит весь путь до кнопки Confirm
+env.SniperTest = function(text)
+    local root = playerGui:FindFirstChild("TopNotification")
+    local holder = root and root:FindFirstChild("TopNotification")
+    if not holder then warn("[sniper] нет PlayerGui.TopNotification.TopNotification") return end
+    local fake = Instance.new("TextLabel")
+    fake.Name = "SniperTest"
+    fake.Size = UDim2.fromOffset(300, 30)
+    fake.Text = text or "code is: TEST123"
+    local wasCollecting = collecting
+    fake.Parent = holder
+    task.delay(math.max(2, CONFIG.Settle + 1), function()
+        fake:Destroy()
+        -- тест не должен обрывать уже идущий сбор
+        if not wasCollecting then stopCollecting() end
+    end)
+end
+
+-- диагностика: пишет каждый изменившийся текст с полным путём
+local spying = false
+env.SniperSpy = function(seconds)
+    if spying then return end
+    spying = true
+    seconds = seconds or 60
+    local lines, spyConns, t0 = {}, {}, os.clock()
+    local function add(path, text)
+        if #lines >= 5000 or not string.find(text, "%S") then return end
+        table.insert(lines, string.format("%.2f | %s | %s", os.clock() - t0, path, text))
+    end
+    local function watch(v, isNew)
+        if not (v:IsA("TextLabel") or v:IsA("TextButton") or v:IsA("TextBox")) then return end
+        local c = v:GetPropertyChangedSignal("Text"):Connect(function() add(v:GetFullName(), v.Text) end)
+        table.insert(spyConns, c)
+        track(c)
+        if isNew then task.defer(function() add(v:GetFullName() .. " (new)", v.Text) end) end
+    end
+    for _, root in ipairs({ playerGui, workspace }) do
+        for _, v in ipairs(root:GetDescendants()) do watch(v, false) end
+        local c = root.DescendantAdded:Connect(function(v) watch(v, true) end)
+        table.insert(spyConns, c)
+        track(c)
+    end
+    local chat = TextChatService.MessageReceived:Connect(function(msg)
+        add("chat " .. (msg.TextSource and msg.TextSource.Name or "system"), msg.Text)
+    end)
+    table.insert(spyConns, chat)
+    track(chat)
+    log("запись текстов: " .. seconds .. " с", C.yellow)
+
+    task.delay(seconds, function()
+        for _, c in ipairs(spyConns) do c:Disconnect() end
+        spying = false
+        local out = table.concat(lines, "\n")
+        if writefile then writefile("sniper_spy.txt", out) else print(out) end
+        if gui.Parent then log("записано строк: " .. #lines .. " (sniper_spy.txt)", C.yellow) end
+    end)
+end
+
+-- тест: покупка брейнрота прогоняет его имя как поддельный анонс
+track(game:GetService("ProximityPromptService").PromptTriggered:Connect(function(prompt)
+    if not CONFIG.BuyTest then return end
+    print("[sniper] кнопка:", prompt.ActionText, "|", prompt.ObjectText)
+    local low = string.lower(prompt.ActionText .. " " .. prompt.ObjectText)
+    if not (string.find(low, "purchase", 1, true) or string.find(low, "buy", 1, true)) then return end
+    local name = string.gsub(stripTags(prompt.ObjectText), "[^%w]", "")
+    env.SniperTest(CONFIG.Trigger .. " " .. (name ~= "" and name or "BUYTEST"))
+end))
+
+local function unload()
+    FX.shutdown()
+    for _, c in ipairs(conns) do c:Disconnect() end
+    for _, c in ipairs(uisConns) do c:Disconnect() end
+    env.SniperTest = nil
+    env.SniperSpy = nil
+    env.SniperUnload = nil
+    saveConfig()
+    collecting = false
+    collectId += 1
+    gui:Destroy()
+end
+env.SniperUnload = unload
+closeBtn.MouseButton1Click:Connect(unload)
+
+log("Скрипт запущен. Триггер: " .. CONFIG.Trigger, C.ok)
+log("Жду сообщение админа", C.dim)
+print("[sniper] запущен, проверка: getgenv().SniperTest()")
+
+-- автосохранение
+task.spawn(function()
+    while gui.Parent do
+        saveConfig()
+        task.wait(1)
+    end
+end)
+
+-- Старт: иконка «выпрыгивает», затем из неё вылетает окно
+task.spawn(function()
+    TweenService:Create(iconScale, TweenInfo.new(0.55, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+    task.wait(0.5)
+    openPanel()
+end)
