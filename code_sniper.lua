@@ -62,14 +62,14 @@ local CONFIG_FILE = "codesniper_config.json"
 local savedJson
 
 local function saveConfig()
-    if not writefile then return end
-    pcall(function()
+    if not writefile then return false end
+    return (pcall(function()
         local json = game:GetService("HttpService"):JSONEncode(CONFIG)
         if json ~= savedJson then
             writefile(CONFIG_FILE, json)
             savedJson = json
         end
-    end)
+    end))
 end
 
 do
@@ -723,6 +723,13 @@ local function refreshAll()
     for _, fn in ipairs(refreshers) do fn() end
 end
 local waitingKey = false
+local modalOpen = false -- открыто окно подтверждения: ползунки не реагируют
+-- уменьшенный лимит строк лога применяется сразу, а не со следующей записи
+table.insert(refreshers, function()
+    while #logEntries > CONFIG.LogLines do
+        table.remove(logEntries, 1):Destroy()
+    end
+end)
 local ROW = 256 -- внутренняя ширина карточки
 
 local function columns(page)
@@ -784,49 +791,192 @@ local function toggle(row, text, key)
     show()
 end
 
-local drag -- активный ползунок
+local drag -- активный ползунок: { s, input, scroll }
+local sliderLive, sliderLoop = {}, nil
+
+local function renderSlider(s)
+    local a = math.clamp(s.pos, 0, 1)
+    local p, g = math.clamp(s.press.x, 0, 1.2), math.clamp(s.glow.x, 0, 1)
+    local off = s.disabled()
+    local color = C.live:Lerp(C.accent, a)
+    local th = 4 + 2 * p
+
+    s.track.Size = UDim2.new(1, -12, 0, th)
+    s.fill.Size = UDim2.new(a, 0, 1, 0)
+    s.fill.BackgroundColor3 = color
+    s.fill.BackgroundTransparency = off and 0.7 or 0
+    for i, gl in ipairs(s.glows) do
+        gl.Size = UDim2.new(a, i * 4, 1, i * 4)
+        gl.Position = UDim2.new(0, -i * 2, 0.5, 0)
+        gl.BackgroundColor3 = color
+        gl.BackgroundTransparency = off and 1 or math.clamp(1 - (0.10 + 0.22 * g) / i, 0, 1)
+    end
+    s.zone.BackgroundColor3 = color
+    s.zone.BackgroundTransparency = 1 - 0.10 * g
+
+    s.knob.Position = UDim2.new(a, 0, 0.5, 0)
+    s.knobScale.Scale = math.max(0.5, 1 + 0.45 * s.press.x)
+    s.knob.BackgroundColor3 = C.text:Lerp(color, 0.25 * g)
+    s.knob.BackgroundTransparency = off and 0.7 or 0
+    s.ring.Position = s.knob.Position
+    local d = 14 + 12 * p
+    s.ring.Size = UDim2.fromOffset(d, d)
+    s.ring.BackgroundColor3 = color
+    s.ring.BackgroundTransparency = off and 1 or math.clamp(1 - 0.35 * g, 0, 1)
+
+    local shown = s.num
+    if math.abs(shown - CONFIG[s.key]) < s.step / 2 then
+        shown = CONFIG[s.key]
+    else
+        shown = math.floor(shown / s.step + 0.5) * s.step
+    end
+    local text = string.format("%g", shown)
+    if not s.box:IsFocused() then s.box.Text = text end
+    s.boxScale.Scale = 1 + 0.12 * math.max(0, s.pop.x)
+    s.box.TextColor3 = C.text:Lerp(color, math.clamp(s.pop.x + 0.6 * p, 0, 1))
+
+    local bs = math.max(0, s.bubbleSpring.x)
+    s.bubble.Visible = bs > 0.05
+    s.bubbleScale.Scale = bs
+    s.bubble.Position = UDim2.fromOffset(math.clamp(6 + a * (ROW - 12), 24, ROW - 24), 23)
+    s.bubble.BackgroundColor3 = color
+    s.bubble.Text = text
+end
+
+local function stepSlider(s, dt)
+    local held = drag ~= nil and drag.s == s
+    local breathe = held and 0.05 * math.sin(os.clock() * 6) or 0
+    s.press.t = held and (1 + breathe) or (s.hover and 0.35 or 0)
+    s.glow.t = held and (0.85 + breathe * 3) or (s.hover and 0.4 or 0)
+    s.bubbleSpring.t = held and 1 or 0
+    stepSpring(s.press, dt); stepSpring(s.glow, dt); stepSpring(s.pop, dt); stepSpring(s.bubbleSpring, dt)
+
+    -- экспоненциальное сглаживание: не зависит от FPS и не отстаёт при быстром драге
+    local k = 1 - math.exp(-dt * (held and 24 or 14))
+    local v = CONFIG[s.key]
+    local a = math.clamp((v - s.minV) / (s.maxV - s.minV), 0, 1)
+    s.pos += (a - s.pos) * k
+    s.num += (v - s.num) * k
+
+    if not held and not s.hover and math.abs(a - s.pos) < 0.001 and math.abs(v - s.num) < s.step / 2
+        and settled(s.press) and settled(s.glow) and settled(s.pop) and settled(s.bubbleSpring) then
+        s.pos, s.num = a, v
+        for _, sp in ipairs({ s.press, s.glow, s.pop, s.bubbleSpring }) do sp.x, sp.v = sp.t, 0 end
+        return true
+    end
+    return false
+end
+
+local function endDrag()
+    if not drag then return end
+    drag.scroll.ScrollingEnabled = true
+    drag = nil
+end
+
+local function wakeSlider(s)
+    sliderLive[s] = true
+    if sliderLoop then return end
+    sliderLoop = RunService.Heartbeat:Connect(function(dt)
+        dt = math.min(dt, 1 / 30)
+        -- окно скрыли посреди драга: отпускаем, чтобы прокрутка не осталась выключенной
+        if drag and (not main.Visible or drag.s.disabled()) then endDrag() end
+        for s in pairs(sliderLive) do
+            local done = stepSlider(s, dt)
+            renderSlider(s)
+            if done then sliderLive[s] = nil end
+        end
+        if next(sliderLive) == nil then
+            sliderLoop:Disconnect()
+            sliderLoop = nil
+        end
+    end)
+end
+table.insert(uisConns, { Disconnect = function()
+    endDrag()
+    if sliderLoop then sliderLoop:Disconnect() sliderLoop = nil end
+    table.clear(sliderLive)
+end })
+
 local function slider(row, text, key, minV, maxV, integer)
     local r = row(42)
     local name = label(r, text, 0, 0, ROW - 62, 22)
     local box = input(r, ROW - 56, 0, 56, 22)
     box.TextXAlignment = Enum.TextXAlignment.Center
-    local hit = new("TextButton", { Text = "", BackgroundTransparency = 1, Position = UDim2.fromOffset(0, 24), Size = UDim2.fromOffset(ROW, 18) }, r)
-    FX.attach(hit, { scale = false, radius = 6, zone = r })
-    local track = frame(hit, 6, 7, ROW - 12, 4, C.deep)
+    local hit = new("TextButton", { Text = "", AutoButtonColor = false, BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(0, 20), Size = UDim2.fromOffset(ROW, 22), ZIndex = 3 }, r)
+    local zone = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0 }, hit)
+    corner(zone, 8)
+    local track = new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromOffset(6, 11),
+        Size = UDim2.new(1, -12, 0, 4), BackgroundColor3 = C.deep, BorderSizePixel = 0, ZIndex = 2 }, hit)
     corner(track, 4)
-    local fill = frame(track, 0, 0, 0, 4, C.accent)
-    corner(fill, 4)
-    local knob = frame(track, 0, -4, 12, 12, C.text)
-    knob.AnchorPoint = Vector2.new(0.5, 0)
-    corner(knob, 12)
-    local function disabled() return key == "MaxWords" and CONFIG.Progressive end
+    local function part(zi, anchorX, anchorY)
+        local f = new("Frame", { AnchorPoint = Vector2.new(anchorX, anchorY), Position = UDim2.fromScale(0, 0.5),
+            BorderSizePixel = 0, ZIndex = zi }, track)
+        corner(f, 20)
+        return f
+    end
+    local glows = { part(1, 0, 0.5), part(1, 0, 0.5) }
+    local fill = part(2, 0, 0.5)
+    local ring = part(3, 0.5, 0.5)
+    local knob = part(4, 0.5, 0.5)
+    knob.Size = UDim2.fromOffset(12, 12)
+    local bubble = new("TextLabel", { AnchorPoint = Vector2.new(0.5, 1), Size = UDim2.fromOffset(46, 18),
+        BorderSizePixel = 0, Font = FB, TextSize = 12, TextColor3 = C.accentText, Text = "", Visible = false, ZIndex = 4 }, r)
+    corner(bubble, 8)
+
+    local start = math.clamp((CONFIG[key] - minV) / (maxV - minV), 0, 1)
+    local s = {
+        key = key, minV = minV, maxV = maxV, step = maxV <= 2 and 0.05 or 1,
+        box = box, zone = zone, track = track, glows = glows, fill = fill, ring = ring, knob = knob, bubble = bubble,
+        knobScale = new("UIScale", {}, knob), boxScale = new("UIScale", {}, box), bubbleScale = new("UIScale", {}, bubble),
+        press = spring(), glow = spring(), pop = spring(), bubbleSpring = spring(),
+        pos = start, num = CONFIG[key], last = CONFIG[key], hover = false,
+    }
+    s.disabled = function() return key == "MaxWords" and CONFIG.Progressive end
+
     local function show()
-        local a = math.clamp((CONFIG[key] - minV) / (maxV - minV), 0, 1)
-        box.Text = string.format("%g", CONFIG[key])
-        fill.Size = UDim2.new(a, 0, 1, 0)
-        knob.Position = UDim2.new(a, 0, 0, -4)
-        local off = disabled()
+        if CONFIG[key] ~= s.last then
+            s.last = CONFIG[key]
+            s.pop.v += 9 -- толчок числового значения
+        end
+        local off = s.disabled()
         box.TextEditable = not off
         box.TextTransparency = off and 0.6 or 0
         name.TextColor3 = off and C.dim or C.text
-        fill.BackgroundTransparency, knob.BackgroundTransparency = off and 0.7 or 0, off and 0.7 or 0
+        renderSlider(s)
+        wakeSlider(s)
     end
     local function fromX(x)
         local a = math.clamp((x - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
-        local step = maxV <= 2 and 0.05 or 1
-        local v = math.floor((minV + a * (maxV - minV)) / step + 0.5) * step
-        CONFIG[key] = math.clamp(v, minV, maxV)
+        local v = math.floor((minV + a * (maxV - minV)) / s.step + 0.5) * s.step
+        v = math.clamp(v, minV, maxV)
+        if v == CONFIG[key] then return end
+        CONFIG[key] = v
         refreshAll()
     end
+    s.move = fromX
+
+    hit.MouseEnter:Connect(function()
+        if s.disabled() then return end
+        s.hover = true
+        wakeSlider(s)
+    end)
+    hit.MouseLeave:Connect(function()
+        s.hover = false
+        wakeSlider(s)
+    end)
     hit.InputBegan:Connect(function(i)
-        if disabled() then return end
+        if drag or modalOpen or s.disabled() then return end
         if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            if i.UserInputType == Enum.UserInputType.Touch then s.hover = false end
             local scroll = hit:FindFirstAncestorOfClass("ScrollingFrame")
             scroll.ScrollingEnabled = false
-            drag = { move = fromX, scroll = scroll }
+            drag = { s = s, input = i, scroll = scroll }
             fromX(i.Position.X)
+            wakeSlider(s)
         end
     end)
+    box.Focused:Connect(function() box.Text = string.format("%g", CONFIG[key]) end)
     box.FocusLost:Connect(function()
         local n = tonumber((string.gsub(box.Text, ",", "."))) or CONFIG[key]
         if integer then n = math.floor(n) end
@@ -836,17 +986,24 @@ local function slider(row, text, key, minV, maxV, integer)
     table.insert(refreshers, show)
     show()
 end
+-- драг слушаем глобально: палец/курсор может уйти за пределы полосы
 uis(UserInputService.InputChanged, function(i)
-    if drag and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-        drag.move(i.Position.X)
+    if not drag then return end
+    local mouse = drag.input.UserInputType == Enum.UserInputType.MouseButton1
+    if (mouse and i.UserInputType == Enum.UserInputType.MouseMovement) or i == drag.input then
+        drag.s.move(i.Position.X)
     end
 end)
 uis(UserInputService.InputEnded, function(i)
-    if drag and (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then
-        drag.scroll.ScrollingEnabled = true
-        drag = nil
+    if not drag then return end
+    local mouse = drag.input.UserInputType == Enum.UserInputType.MouseButton1
+    if i == drag.input or (mouse and i.UserInputType == Enum.UserInputType.MouseButton1) then
+        local s = drag.s
+        endDrag()
+        wakeSlider(s)
     end
 end)
+uis(UserInputService.WindowFocusReleased, endDrag)
 
 local function textField(row, text, key, placeholder)
     local r = row(52)
@@ -1013,8 +1170,9 @@ do
     local row = card(left, "Конфиг")
     local saveBtn = action(row, "Сохранить настройки", C.accent, C.accentText)
     local loadBtn = action(row, "Загрузить настройки")
-    local resetBtn = action(row, "Вернуть стандартные", C.err)
-    resetBtn.BackgroundTransparency = 0.75
+    local resetBtn = action(row, "⟲  Сбросить настройки", C.err)
+    resetBtn.BackgroundTransparency = 0.6
+    stroke(resetBtn, C.err, 0.15, 1.5)
 
     row = card(right, "Диагностика")
     local testBtn = action(row, "Отправить TEST123")
@@ -1049,9 +1207,84 @@ do
         end
         apply("Настройки загружены")
     end)
-    resetBtn.MouseButton1Click:Connect(function()
+    -- уведомление сверху окна
+    local toast = new("TextLabel", {
+        AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, -44), Size = UDim2.fromOffset(320, 36),
+        BackgroundColor3 = C.deep, BorderSizePixel = 0, Font = FB, TextSize = 14, TextColor3 = C.text,
+        Text = "", Visible = false, ZIndex = 60,
+    }, window)
+    corner(toast, 12)
+    local toastStroke = stroke(toast, C.ok, 0.2, 1.5)
+    local toastId = 0
+    local function notify(text, color)
+        toastId += 1
+        local id = toastId
+        toast.Text, toastStroke.Color, toast.Visible = text, color, true
+        tw(toast, 0.35, { Position = UDim2.new(0.5, 0, 0, 10) }, Enum.EasingStyle.Back)
+        task.delay(2.5, function()
+            if id ~= toastId then return end
+            tw(toast, 0.25, { Position = UDim2.new(0.5, 0, 0, -44) }).Completed:Connect(function()
+                if id == toastId then toast.Visible = false end
+            end)
+        end)
+    end
+
+    -- окно подтверждения
+    local shade = new("TextButton", {
+        Text = "", AutoButtonColor = false, Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(),
+        BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false, ZIndex = 50,
+    }, window)
+    corner(shade, 18)
+    local dialog = new("CanvasGroup", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(348, 168),
+        BackgroundTransparency = 1, BorderSizePixel = 0, GroupTransparency = 1,
+    }, shade)
+    local dialogScale = new("UIScale", { Scale = 0.85 }, dialog)
+    local body = frame(dialog, 4, 4, 340, 160, C.bg, 0)
+    body.Active = true
+    corner(body, 16)
+    stroke(body, C.glass, 0.6)
+    label(body, "Сброс настроек", 18, 14, 304, 22, 17, C.text, FB)
+    local question = label(body, "Вы действительно хотите сбросить все настройки до исходных?", 18, 42, 304, 44, 14, C.sub)
+    question.TextWrapped = true
+    question.TextTruncate = Enum.TextTruncate.None
+    local noBtn = button(body, "Отмена", 18, 106, 146, 38)
+    local yesBtn = button(body, "Сбросить", 176, 106, 146, 38, C.err, C.text)
+
+    local dialogId = 0
+    local function openDialog()
+        dialogId += 1
+        modalOpen, waitingKey = true, false
+        endDrag()
+        shade.Visible = true
+        tw(shade, 0.2, { BackgroundTransparency = 0.4 })
+        tw(dialog, 0.2, { GroupTransparency = 0 })
+        tw(dialogScale, 0.35, { Scale = 1 }, Enum.EasingStyle.Back)
+    end
+    local function closeDialog()
+        dialogId += 1
+        local id = dialogId
+        modalOpen = false
+        tw(dialog, 0.15, { GroupTransparency = 1 })
+        tw(dialogScale, 0.15, { Scale = 0.9 })
+        tw(shade, 0.18, { BackgroundTransparency = 1 }).Completed:Connect(function()
+            if id == dialogId then shade.Visible = false end
+        end)
+    end
+
+    resetBtn.MouseButton1Click:Connect(openDialog)
+    noBtn.MouseButton1Click:Connect(closeDialog)
+    yesBtn.MouseButton1Click:Connect(function()
+        if not modalOpen then return end
         for key, def in pairs(DEFAULTS) do CONFIG[key] = def end
         apply("Стандартные настройки возвращены")
+        local saved = saveConfig()
+        closeDialog()
+        if saved then
+            notify("✓  Настройки сброшены", C.ok)
+        else
+            notify("Сброшено, но файл не записан", C.warn)
+        end
     end)
     testBtn.MouseButton1Click:Connect(function()
         local env = getgenv and getgenv() or _G
