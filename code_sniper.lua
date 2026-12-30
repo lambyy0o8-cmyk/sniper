@@ -43,6 +43,7 @@ local DEFAULTS = {
     Sync        = true,
     BgUrl       = "",
     AnimDur     = 0.22,
+    TopOnly     = true,
     SrcAdmin    = true,
     SrcSystem   = true,
     SrcChat     = true,
@@ -242,6 +243,9 @@ end
 -- Roblox не имеет Pointer Events: Pointer = InputBegan/InputEnded/InputChanged
 -- для Touch и MouseButton1 (мышь и тач, отмена через UserInputState.Cancel).
 local UT = Enum.UserInputType
+-- мобильная компоновка: всё в одной таблице, чтобы не упереться в лимит 200 локалов
+local MUI = { active = false, folded = false, orig = {}, toggles = {}, sliders = {}, fields = {},
+    actions = {}, cards = {}, columns = {}, shadows = {} }
 local FX = { live = {}, loop = nil, lastTouch = -math.huge }
 local fxConns = {}
 local SPRING_K, SPRING_C = 280, 20 -- жёсткость и демпфер: при отпускании есть лёгкий перелёт
@@ -333,6 +337,7 @@ local function beginHold(s, input)
     end
     if s.input then return end -- уже удерживается другим указателем
     s.input, s.held = input, true
+    s.from = input.Position
     if s.opts.onPress then s.opts.onPress(input) end
     activate(s)
 end
@@ -367,7 +372,11 @@ table.insert(fxConns, UserInputService.InputChanged:Connect(function(input)
                 follows = s.input == input or touches == 1
             end
             if follows then
-                if not inside(s.zone, input.Position, kind == UT.Touch and 14 or 6) then
+                -- палец поехал по списку: это прокрутка, а не нажатие
+                if kind == UT.Touch and not s.opts.zone and s.el:FindFirstAncestorOfClass("ScrollingFrame")
+                    and (input.Position - s.from).Magnitude > 12 then
+                    release(s, "cancel", input)
+                elseif not inside(s.zone, input.Position, kind == UT.Touch and 14 or 6) then
                     release(s, "cancel", input)
                 elseif s.opts.onMove then
                     s.opts.onMove(input)
@@ -505,6 +514,7 @@ local mainScale = new("UIScale", {}, main)
 for i = 1, 4 do -- мягкая тень
     local s = frame(main, PAD - i * 4, PAD - i * 4 + 6, W + i * 8, H + i * 8, Color3.new(), 0.91)
     corner(s, 18 + i * 4)
+    MUI.shadows[i] = s
 end
 local window = frame(main, PAD, PAD, W, H, C.bg, 0.04)
 window.Active = true
@@ -596,12 +606,12 @@ do
     end
     -- драг линзы: палец/курсор ведёт маркер, отпускание выбирает вкладку под ним
     local function tabAt(x)
-        local localX = x - dock.AbsolutePosition.X
+        local localX = (x - dock.AbsolutePosition.X) / fit -- пиксели экрана в юниты дока
         return math.clamp(math.floor((localX - 4) / tabW) + 1, 1, #TABS), localX
     end
     local function lensFollow(input)
         local _, localX = tabAt(input.Position.X)
-        marker.Position = UDim2.fromOffset(math.clamp(localX - tabW / 2, 4, W - 32 - 4 - tabW), 4)
+        marker.Position = UDim2.fromOffset(math.clamp(localX - tabW / 2, 4, dock.Size.X.Offset - 4 - tabW), 4)
     end
     local function dockFX(i)
         return {
@@ -631,6 +641,34 @@ do
         b.MouseButton1Click:Connect(function() show(i) end)
     end
     show(1)
+
+    MUI.layoutDock = function(lw, lh)
+        tabW = (lw - 24) / #TABS
+        MUI.set(dock, "Position", UDim2.fromOffset(8, lh - 64))
+        MUI.set(dock, "Size", UDim2.fromOffset(lw - 16, 56))
+        MUI.set(marker, "Size", UDim2.fromOffset(tabW, 48))
+        marker.Position = UDim2.fromOffset(4 + (current - 1) * tabW, 4)
+        for i, b in ipairs(buttons) do
+            MUI.set(b.text.Parent, "Position", UDim2.fromOffset(4 + (i - 1) * tabW, 4))
+            MUI.set(b.text.Parent, "Size", UDim2.fromOffset(tabW, 48))
+            MUI.set(b.text, "Position", UDim2.fromOffset(0, 27))
+            MUI.set(b.text, "Size", UDim2.fromOffset(tabW, 18))
+            MUI.set(b.text, "TextSize", 12)
+            MUI.set(b.text, "TextXAlignment", Enum.TextXAlignment.Center)
+            local cells = ICONS[TABS[i][2]]
+            for n, p in ipairs(b.icon) do
+                MUI.set(p, "Position", UDim2.fromOffset(math.floor(tabW / 2 - 8) + cells[n][1], 7 + cells[n][2]))
+            end
+        end
+    end
+    MUI.deskDock = function()
+        tabW = (W - 40) / #TABS
+        marker.Position = UDim2.fromOffset(4 + (current - 1) * tabW, 4)
+    end
+    MUI.fold = function(folded)
+        dock.Visible = not folded
+        pages[current].Visible = not folded
+    end
 end
 
 ---------------------------------------------------------------------
@@ -746,6 +784,7 @@ local function columns(page)
         new("UIPadding", { PaddingBottom = UDim.new(0, 6) }, col)
         out[i] = col
     end
+    table.insert(MUI.columns, { out[1], out[2] })
     return out[1], out[2], scroll
 end
 
@@ -757,10 +796,12 @@ local function card(column, title)
     new("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, c)
     new("UIPadding", { PaddingTop = UDim.new(0, 10), PaddingBottom = UDim.new(0, 12), PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) }, c)
     local n = 0
+    MUI.cards[c] = { column = column, rows = {} }
     local function row(h)
         n += 1
         local r = frame(c, 0, 0, ROW, h)
         r.LayoutOrder = n
+        table.insert(MUI.cards[c].rows, r)
         return r
     end
     label(row(20), title, 0, 0, ROW, 20, 15, C.text, FB)
@@ -777,16 +818,22 @@ local function toggle(row, text, key)
     local function show()
         local on = CONFIG[key]
         tw(track, 0.18, { BackgroundColor3 = on and C.accent or C.deep })
-        tw(knob, 0.22, { Position = UDim2.fromOffset(on and 23 or 3, 3), BackgroundColor3 = on and C.accentText or C.sub }, Enum.EasingStyle.Back)
+        tw(knob, 0.22, { Position = UDim2.fromOffset(on and (MUI.active and 27 or 23) or 3, 3), BackgroundColor3 = on and C.accentText or C.sub }, Enum.EasingStyle.Back)
     end
     if key == "AutoRedeem" and not firesignal then
         name.Text, name.TextColor3 = "Ввод недоступен: нет firesignal", C.sub
     end
-    track.MouseButton1Click:Connect(function()
+    local function flip()
         if key == "AutoRedeem" and not firesignal then return end
         CONFIG[key] = not CONFIG[key]
         refreshAll()
-    end)
+    end
+    track.MouseButton1Click:Connect(flip)
+    -- на телефоне нажимается вся строка, а не только маленький переключатель
+    local wide = new("TextButton", { Text = "", AutoButtonColor = false, BackgroundTransparency = 1,
+        Size = UDim2.new(1, -64, 1, 0), Visible = false }, r)
+    wide.MouseButton1Click:Connect(flip)
+    table.insert(MUI.toggles, { r = r, name = name, track = track, knob = knob, wide = wide, show = show })
     table.insert(refreshers, show)
     show()
 end
@@ -801,7 +848,8 @@ local function renderSlider(s)
     local color = C.live:Lerp(C.accent, a)
     local th = 4 + 2 * p
 
-    s.track.Size = UDim2.new(1, -12, 0, th)
+    local inset, rw = s.inset or 6, s.rw or ROW
+    s.track.Size = UDim2.new(1, -2 * inset, 0, th)
     s.fill.Size = UDim2.new(a, 0, 1, 0)
     s.fill.BackgroundColor3 = color
     s.fill.BackgroundTransparency = off and 0.7 or 0
@@ -819,7 +867,7 @@ local function renderSlider(s)
     s.knob.BackgroundColor3 = C.text:Lerp(color, 0.25 * g)
     s.knob.BackgroundTransparency = off and 0.7 or 0
     s.ring.Position = s.knob.Position
-    local d = 14 + 12 * p
+    local d = (s.ringBase or 14) + 12 * p
     s.ring.Size = UDim2.fromOffset(d, d)
     s.ring.BackgroundColor3 = color
     s.ring.BackgroundTransparency = off and 1 or math.clamp(1 - 0.35 * g, 0, 1)
@@ -838,7 +886,7 @@ local function renderSlider(s)
     local bs = math.max(0, s.bubbleSpring.x)
     s.bubble.Visible = bs > 0.05
     s.bubbleScale.Scale = bs
-    s.bubble.Position = UDim2.fromOffset(math.clamp(6 + a * (ROW - 12), 24, ROW - 24), 23)
+    s.bubble.Position = UDim2.fromOffset(math.clamp(inset + a * (rw - 2 * inset), 24, rw - 24), s.bubbleY or 23)
     s.bubble.BackgroundColor3 = color
     s.bubble.Text = text
 end
@@ -956,8 +1004,10 @@ local function slider(row, text, key, minV, maxV, integer)
     end
     s.move = fromX
 
+    table.insert(MUI.sliders, { s = s, r = r, name = name, box = box, hit = hit, track = track, knob = knob })
+
     hit.MouseEnter:Connect(function()
-        if s.disabled() then return end
+        if s.disabled() or UserInputService:GetLastInputType() == Enum.UserInputType.Touch then return end
         s.hover = true
         wakeSlider(s)
     end)
@@ -970,10 +1020,24 @@ local function slider(row, text, key, minV, maxV, integer)
         if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
             if i.UserInputType == Enum.UserInputType.Touch then s.hover = false end
             local scroll = hit:FindFirstAncestorOfClass("ScrollingFrame")
-            scroll.ScrollingEnabled = false
-            drag = { s = s, input = i, scroll = scroll }
-            fromX(i.Position.X)
-            wakeSlider(s)
+            local function begin(x)
+                MUI.pending = nil
+                if drag or modalOpen or s.disabled() then return end
+                scroll.ScrollingEnabled = false
+                drag = { s = s, input = i, scroll = scroll }
+                fromX(x)
+                wakeSlider(s)
+            end
+            if MUI.active and i.UserInputType == Enum.UserInputType.Touch then
+                -- ждём намерение: вбок или удержание = ползунок, вверх/вниз = прокрутка
+                local p = { input = i, from = i.Position, begin = begin }
+                MUI.pending = p
+                task.delay(0.18, function()
+                    if MUI.pending == p and (i.Position - p.from).Magnitude < 8 then begin(i.Position.X) end
+                end)
+            else
+                begin(i.Position.X)
+            end
         end
     end)
     box.Focused:Connect(function() box.Text = string.format("%g", CONFIG[key]) end)
@@ -988,6 +1052,15 @@ local function slider(row, text, key, minV, maxV, integer)
 end
 -- драг слушаем глобально: палец/курсор может уйти за пределы полосы
 uis(UserInputService.InputChanged, function(i)
+    local p = MUI.pending
+    if p and i == p.input then
+        local d = i.Position - p.from
+        if math.abs(d.X) > 8 and math.abs(d.X) > math.abs(d.Y) then
+            p.begin(i.Position.X)
+        elseif math.abs(d.Y) > 8 then
+            MUI.pending = nil
+        end
+    end
     if not drag then return end
     local mouse = drag.input.UserInputType == Enum.UserInputType.MouseButton1
     if (mouse and i.UserInputType == Enum.UserInputType.MouseMovement) or i == drag.input then
@@ -995,6 +1068,12 @@ uis(UserInputService.InputChanged, function(i)
     end
 end)
 uis(UserInputService.InputEnded, function(i)
+    local p = MUI.pending
+    if p and i == p.input then
+        MUI.pending = nil
+        -- короткий тап по полосе ставит значение
+        if (i.Position - p.from).Magnitude < 8 then p.begin(i.Position.X) end
+    end
     if not drag then return end
     local mouse = drag.input.UserInputType == Enum.UserInputType.MouseButton1
     if i == drag.input or (mouse and i.UserInputType == Enum.UserInputType.MouseButton1) then
@@ -1015,11 +1094,14 @@ local function textField(row, text, key, placeholder)
         CONFIG[key] = (box.Text == "" and key == "Trigger") and DEFAULTS[key] or box.Text
         refreshAll()
     end)
+    table.insert(MUI.fields, { r = r, box = box })
     table.insert(refreshers, show)
     show()
 end
 local function action(row, text, bg, fg)
-    local b = button(row(34), text, 0, 0, ROW, 34, bg, fg)
+    local r = row(34)
+    local b = button(r, text, 0, 0, ROW, 34, bg, fg)
+    table.insert(MUI.actions, { r = r, b = b })
     return b
 end
 
@@ -1028,6 +1110,7 @@ do
     local quick = glass(frame(homePage, 16, 254, 270, 46), 14)
     local function row(h) return frame(quick, 7, 11, ROW, h) end
     toggle(row, "Вводить код сразу", "AutoRedeem")
+    MUI.quick = quick
 end
 
 ---------------------------------------------------------------------
@@ -1068,6 +1151,7 @@ do
     slider(row, "Не повторять код, с", "Dedup", 0, 600)
 
     row = card(right, "Откуда читать")
+    toggle(row, "ТОЛЬКО сверху (админ)", "TopOnly")
     toggle(row, "Сообщения админа (сверху)", "SrcAdmin")
     toggle(row, "Системные уведомления", "SrcSystem")
     toggle(row, "Системный чат", "SrcChat")
@@ -1154,6 +1238,7 @@ do
     end)
     table.insert(refreshers, showKey)
     showKey()
+    MUI.keyRow = { r = r, label = r:FindFirstChildOfClass("TextLabel"), btn = keyBtn }
     toggle(row, "Анимация открытия", "Anim")
     slider(row, "Длительность анимации, с", "AnimDur", 0.05, 1)
     slider(row, "Строк в логе", "LogLines", 10, 300, true)
@@ -1272,6 +1357,9 @@ do
         end)
     end
 
+    MUI.result, MUI.toast = result, toast
+    MUI.dialog = { frame = dialog, body = body, question = question, no = noBtn, yes = yesBtn }
+
     resetBtn.MouseButton1Click:Connect(openDialog)
     noBtn.MouseButton1Click:Connect(closeDialog)
     yesBtn.MouseButton1Click:Connect(function()
@@ -1359,7 +1447,10 @@ do
     local function updateScale()
         tw(iconScale, 0.14, { Scale = down and 0.9 or (hovering and 1.1 or 1) })
     end
-    icon.MouseEnter:Connect(function() hovering = true updateScale() end)
+    icon.MouseEnter:Connect(function()
+        if UserInputService:GetLastInputType() == Enum.UserInputType.Touch then return end
+        hovering = true updateScale()
+    end)
     icon.MouseLeave:Connect(function() hovering = false updateScale() end)
     icon.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
@@ -1402,6 +1493,11 @@ do
             -- шапка всегда остаётся в пределах экрана
             local x = math.clamp(startPos.X.Scale * sz.X + startPos.X.Offset + d.X, 60, sz.X - 60)
             local y = math.clamp(startPos.Y.Scale * sz.Y + startPos.Y.Offset + d.Y, H * fit / 2, sz.Y + H * fit / 2 - 52)
+            if MUI.active then
+                local hw, hh = window.Size.X.Offset * fit / 2, window.Size.Y.Offset * fit / 2
+                x = math.clamp(startPos.X.Scale * sz.X + startPos.X.Offset + d.X, hw, math.max(hw, sz.X - hw))
+                y = math.clamp(startPos.Y.Scale * sz.Y + startPos.Y.Offset + d.Y, hh, math.max(hh, sz.Y - hh))
+            end
             main.Position = UDim2.fromOffset(x, y)
             panelPos = main.Position
         end
@@ -1411,6 +1507,244 @@ do
             dragging = false
         end
     end)
+end
+
+---------------------------------------------------------------------
+-- Mobile UI: те же инстансы и обработчики, другая компоновка.
+-- Desktop-значения запоминаются при первом изменении и возвращаются как были.
+---------------------------------------------------------------------
+do
+    local GuiService = game:GetService("GuiService")
+    local v2, sz2 = UDim2.fromOffset, UDim2.fromOffset
+    local deskRefit = refit
+
+    function MUI.set(o, prop, value)
+        local saved = MUI.orig[o]
+        if not saved then saved = {} MUI.orig[o] = saved end
+        if saved[prop] == nil then saved[prop] = o[prop] end
+        o[prop] = value
+    end
+    local set = MUI.set
+    local function box(o, x, y, w, h)
+        set(o, "Position", v2(x, y))
+        set(o, "Size", sz2(w, h))
+    end
+
+    local homeScroll = new("ScrollingFrame", {
+        Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
+        ScrollBarImageColor3 = C.glass, CanvasSize = UDim2.new(), ScrollingDirection = Enum.ScrollingDirection.Y,
+        Visible = false,
+    }, homePage)
+    local foldBtn = button(header, "▲", 0, 6, 40, 40)
+    foldBtn.Visible = false
+
+    local function layoutHome(lw, two)
+        set(homeScroll, "Visible", true)
+        for _, o in ipairs({ hero, startBtn, manualBox, manualBtn, MUI.quick, logCard }) do
+            set(o, "Parent", homeScroll)
+        end
+        local cw = two and math.floor((lw - 36) / 2) or lw - 24
+        box(hero, 12, 2, cw, 142)
+        set(lastLbl, "Size", sz2(cw - 32, 44))
+        set(statusText, "Size", sz2(cw - 32, 34))
+        set(timerTrack, "Size", sz2(cw - 32, 4))
+        box(startBtn, 12, 154, cw, 52)
+        box(manualBox, 12, 216, cw - 118, 46)
+        set(manualBox, "TextSize", 16)
+        box(manualBtn, 12 + cw - 108, 216, 108, 46)
+        box(MUI.quick, 12, 272, cw, 64)
+        local lx, ly = 12, 346
+        if two then lx, ly = 24 + cw, 2 end
+        local lh = two and 334 or 280
+        box(logCard, lx, ly, cw, lh)
+        box(logBody, 8, 36, cw - 16, lh - 44)
+        set(homeScroll, "CanvasSize", sz2(0, ly + lh + 10))
+    end
+
+    local function layoutSettings(lw, two)
+        local cw = two and math.floor((lw - 36) / 2) or lw - 24
+        local rw = cw - 24
+        for _, pair in ipairs(MUI.columns) do
+            box(pair[1], 12, 2, cw, 0)
+            box(pair[2], two and 24 + cw or 12, 2, cw, 0)
+        end
+        for c, info in pairs(MUI.cards) do
+            local target = info.column
+            if not two then
+                for _, pair in ipairs(MUI.columns) do
+                    if pair[2] == info.column then target = pair[1] end
+                end
+            end
+            set(c, "Parent", target)
+            set(c, "Size", sz2(cw, 0))
+            for _, r in ipairs(info.rows) do
+                set(r, "Size", sz2(rw, r.Size.Y.Offset))
+                local title = r:FindFirstChildOfClass("TextLabel")
+                if title and title.Size.Y.Offset <= 20 then set(title, "Size", sz2(rw, title.Size.Y.Offset)) end
+            end
+        end
+
+        -- строка быстрого доступа на главной живёт вне карточек
+        local quickW = (two and math.floor((lw - 36) / 2) or lw - 24) - 24
+        for _, t in ipairs(MUI.toggles) do
+            local quick = t.r.Parent == MUI.quick
+            local w = quick and quickW or rw
+            if quick then set(t.r, "Position", v2(12, 10)) end
+            set(t.r, "Size", sz2(w, 44))
+            set(t.name, "Size", sz2(w - 62, 44))
+            set(t.name, "TextWrapped", true)
+            set(t.name, "TextSize", 15)
+            box(t.track, w - 52, 8, 52, 28)
+            set(t.knob, "Size", sz2(22, 22))
+            set(t.wide, "Visible", true)
+            t.show()
+        end
+        for _, f in ipairs(MUI.fields) do
+            set(f.r, "Size", sz2(rw, 66))
+            set(f.box, "Size", sz2(rw, 42))
+            set(f.box, "TextSize", 16)
+        end
+        for _, a in ipairs(MUI.actions) do
+            set(a.r, "Size", sz2(rw, 46))
+            set(a.b, "Size", sz2(rw, 46))
+            set(a.b, "TextSize", 15)
+        end
+        local k = MUI.keyRow
+        set(k.r, "Size", sz2(rw, 44))
+        set(k.label, "Size", sz2(rw - 150, 44))
+        box(k.btn, rw - 140, 0, 140, 44)
+
+        for _, x in ipairs(MUI.sliders) do
+            set(x.r, "Size", sz2(rw, 80))
+            set(x.name, "Size", sz2(rw - 76, 32))
+            set(x.name, "TextWrapped", true)
+            box(x.box, rw - 68, 0, 68, 32)
+            set(x.box, "TextSize", 16)
+            box(x.hit, 0, 36, rw, 44)
+            set(x.track, "Position", v2(12, 22))
+            set(x.knob, "Size", sz2(24, 24))
+            x.s.rw, x.s.inset, x.s.ringBase, x.s.bubbleY = rw, 12, 28, 34
+            renderSlider(x.s)
+        end
+
+        -- подсказка результата диагностики идёт в поток колонки, а не поверх карточек
+        set(MUI.result, "Parent", MUI.columns[#MUI.columns][1])
+        set(MUI.result, "Size", sz2(cw, 40))
+        set(MUI.result, "LayoutOrder", 999)
+    end
+
+    local function layoutMobile(screen)
+        local insetTop = math.max(GuiService:GetGuiInset().Y, 8)
+        local keyboard = UserInputService.OnScreenKeyboardVisible and UserInputService.OnScreenKeyboardSize.Y or 0
+        local availW, availH = screen.X - 12, screen.Y - insetTop - 8 - keyboard
+        local k = math.min(availW / 340, availH / 300)
+        local scale = k < 1 and math.max(k, 0.55) or (math.min(screen.X, screen.Y) >= 700 and 1.2 or 1)
+        local landscape = screen.X > screen.Y
+        local lw = math.floor(math.min(availW / scale, landscape and 720 or 480))
+        local lh = math.floor(math.min(availH / scale, 800))
+        local two = lw >= 600
+        local wh = MUI.folded and 52 or lh
+
+        MUI.active = true
+        fit = scale
+        mainScale.Scale = scale
+
+        set(main, "Size", sz2(lw + PAD * 2, wh + PAD * 2))
+        set(window, "Size", sz2(lw, wh))
+        for i, s in ipairs(MUI.shadows) do set(s, "Size", sz2(lw + i * 8, wh + i * 8)) end
+
+        set(header, "Size", sz2(lw, 52))
+        box(closeBtn, lw - 46, 6, 40, 40)
+        box(hideBtn, lw - 92, 6, 40, 40)
+        foldBtn.Position = v2(lw - 138, 6)
+        foldBtn.Text = MUI.folded and "▼" or "▲"
+        set(foldBtn, "Visible", true)
+        local compact = lw < 440
+        local pw = compact and 28 or 100
+        box(pill, lw - 146 - pw, 12, pw, 28)
+        set(stateLbl, "Visible", not compact)
+
+        for _, page in ipairs(pages) do set(page, "Size", sz2(lw, lh - 128)) end
+        MUI.layoutDock(lw, lh)
+        layoutHome(lw, two)
+        layoutSettings(lw, two)
+
+        set(MUI.toast, "Size", sz2(math.min(320, lw - 24), 40))
+        local d, dw = MUI.dialog, math.min(348, lw - 16)
+        set(d.frame, "Size", sz2(dw, 180))
+        set(d.body, "Size", sz2(dw - 8, 172))
+        set(d.question, "Size", sz2(dw - 44, 48))
+        local bw = math.floor((dw - 56) / 2)
+        box(d.no, 18, 112, bw, 46)
+        box(d.yes, 30 + bw, 112, bw, 46)
+
+        MUI.fold(MUI.folded)
+
+        panelPos = UDim2.new(0.5, 0, 0, insetTop + wh * scale / 2)
+        if not MUI.folded then panelPos = UDim2.new(0.5, 0, 0, insetTop + availH / 2) end
+        if isOpen then main.Position = panelPos end
+    end
+
+    local function restore()
+        MUI.active, MUI.folded, MUI.pending = false, false, nil
+        for o, saved in pairs(MUI.orig) do
+            for prop, value in pairs(saved) do o[prop] = value end
+        end
+        table.clear(MUI.orig)
+        for _, x in ipairs(MUI.sliders) do
+            x.s.rw, x.s.inset, x.s.ringBase, x.s.bubbleY = nil, nil, nil, nil
+            renderSlider(x.s)
+        end
+        for _, t in ipairs(MUI.toggles) do t.show() end
+        MUI.deskDock()
+        MUI.fold(false)
+        panelPos = UDim2.fromScale(0.5, 0.5)
+        if isOpen then main.Position = panelPos end
+    end
+
+    local retry = false
+    refit = function()
+        local screen = gui.AbsoluteSize
+        if screen.X <= 0 then return end
+        if animating then
+            if not retry then
+                retry = true
+                task.delay(0.2, function() retry = false if gui.Parent then refit() end end)
+            end
+            return
+        end
+        local touchOnly = UserInputService.TouchEnabled and not UserInputService.MouseEnabled
+        endDrag()
+        if touchOnly or screen.X < W + 40 or screen.Y < H + 20 then
+            layoutMobile(screen)
+        else
+            if MUI.active then restore() end
+            deskRefit()
+        end
+        icon.Visible = not (MUI.active and main.Visible)
+    end
+
+    foldBtn.MouseButton1Click:Connect(function()
+        MUI.folded = not MUI.folded
+        refit()
+    end)
+    uis(main:GetPropertyChangedSignal("Visible"), function()
+        icon.Visible = not (MUI.active and main.Visible)
+    end)
+    -- клавиатура телефона: окно сжимается, активное поле прокручивается в видимую зону
+    uis(UserInputService:GetPropertyChangedSignal("OnScreenKeyboardVisible"), function()
+        if not MUI.active then return end
+        refit()
+        task.wait(0.1)
+        local focused = UserInputService:GetFocusedTextBox()
+        if not (focused and focused:IsDescendantOf(gui)) then return end
+        local sf = focused:FindFirstAncestorOfClass("ScrollingFrame")
+        if not sf then return end
+        local over = focused.AbsolutePosition.Y + focused.AbsoluteSize.Y - (sf.AbsolutePosition.Y + sf.AbsoluteSize.Y)
+        if over > 0 then sf.CanvasPosition += Vector2.new(0, over + 12) end
+    end)
+
+    refit()
 end
 
 -- таймер сбора: полоса и секунды
@@ -1693,6 +2027,9 @@ end
 
 local recent = {}
 local function feed(source, text)
+    if CONFIG.TopOnly and source ~= "admin" then return end
+    -- локальное сообщение о реконнекте тоже приходит сверху
+    if source == "admin" and string.find(string.lower(text), "you have been rejoined", 1, true) then return end
     if not gui.Parent then return end
     local clean = stripTags(text)
     if not string.find(clean, "%S") then return end
@@ -1703,6 +2040,61 @@ local function feed(source, text)
     task.defer(print, "[sniper] анонс (" .. source .. "):", clean)
     if CONFIG.Debug then log("анонс: " .. clean, C.dim) end
     handle(clean)
+end
+
+-- локальные сообщения игры (магазины, трейды, прыжки): красный/зелёный тост и пара фиксированных фраз
+local NOISE = { "jumps left:", "place the egg in your base!", "you have been rejoined" }
+local function isNoise(raw)
+    local low = string.lower(raw)
+    if string.find(low, "#fa0103", 1, true) or string.find(low, "#92ff67", 1, true) then return true end
+    local clean = stripTags(low)
+    for _, head in ipairs(NOISE) do
+        if string.sub(clean, 1, #head) == head then return true end
+    end
+    return false
+end
+
+-- анонсы сервера прямо из ремоута NotificationController: целиком и раньше интерфейса.
+-- Пока ремоут по каналу молчит, канал читается из лейблов, как раньше.
+local remoteSeen = {}
+do
+    local function onNotify(...)
+        local args = table.pack(...)
+        local text, top = nil, false
+        for i = 1, args.n do
+            local a = args[i]
+            if a == "Top" then top = true
+            elseif not text and type(a) == "string" then text = a end
+        end
+        if CONFIG.Debug then print("[sniper] ремоут:", ...) end
+        if not text or not string.find(text, "%S") then return end
+        local channel = top and "admin" or "system"
+        remoteSeen[channel] = true
+        if top and not CONFIG.SrcAdmin then return end
+        if not top and (not CONFIG.SrcSystem or isNoise(text)) then return end
+        seenAt = os.clock()
+        feed(channel, text)
+        seenAt = nil
+    end
+
+    local hooked = false
+    if getconnections then
+        for _, r in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
+            if r:IsA("RemoteEvent") then
+                local ok, list = pcall(getconnections, r.OnClientEvent)
+                for _, c in ipairs(ok and list or {}) do
+                    local found, src = pcall(function() return debug.info(c.Function, "s") end)
+                    if found and src and string.find(src, "Controllers.NotificationController", 1, true) then
+                        track(r.OnClientEvent:Connect(onNotify))
+                        hooked = true
+                        break
+                    end
+                end
+            end
+            if hooked then break end
+        end
+    end
+    log(hooked and "анонсы: ремоут подключён" or "анонсы: ремоут не найден, читаю интерфейс", hooked and C.ok or C.warn)
 end
 
 local function hookLabel(v, isNew)
@@ -1720,9 +2112,9 @@ local function hookLabel(v, isNew)
         sent, sentAt = text, os.clock()
         seenAt = since
         if isAdmin then
-            if CONFIG.SrcAdmin then feed(source, text) end
+            if CONFIG.SrcAdmin and not remoteSeen.admin then feed(source, text) end
         elseif isSystem then
-            if CONFIG.SrcSystem then feed(source, text) end
+            if CONFIG.SrcSystem and not remoteSeen.system then feed(source, text) end
         elseif CONFIG.SrcOther and hasTriggerIn(text) then
             feed(source, text)
         end
@@ -1731,6 +2123,7 @@ local function hookLabel(v, isNew)
 
     -- готовый текст уходит сразу; лейбл, пойманный на печати по буквам, дальше ждёт Settle
     local function read()
+        if isSystem and isNoise(v.Text) then return end
         local text = stripTags(v.Text)
         local now = os.clock()
         if sent and now - sentAt < 1 and #text > #sent and string.sub(text, 1, #sent) == sent then typing = true end
